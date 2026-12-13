@@ -6,14 +6,16 @@
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Overview>Puts your preferred-language audio track first and default in every MKV/MP4 so Plex downloads play the right language. Lossless remux. Scans hourly and fixes new imports instantly via a Sonarr/Radarr webhook.</Overview>
+  <Overview>Puts your preferred-language audio track first and default in every MKV/MP4 so Plex downloads play the right language. Lossless remux. Scans hourly and fixes new imports instantly via a Sonarr/Radarr webhook. Web UI with login to browse the library, watch progress and change settings.</Overview>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png</Icon>
   <Category>MediaServer:Video Tools:</Category>
-  <Config Name="Webhook port" Target="8787" Default="8787" Mode="tcp" Description="Sonarr/Radarr Connect > Webhook > http://[UNRAID-IP]:8787" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
+  <Config Name="Web UI port" Target="8787" Default="8787" Mode="tcp" Description="Web UI, also used by the Sonarr/Radarr webhook" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
   <Config Name="Data" Target="/data" Default="/mnt/user/data" Mode="rw" Description="Map this EXACTLY like Sonarr/Radarr do (same host folder, same container path) so no path mapping is needed." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
-  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/plex-audiofix" Mode="rw" Description="State database" Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/plex-audiofix</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/plex-audiofix" Mode="rw" Description="Database and settings" Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/plex-audiofix</Config>
   <Config Name="Media folders" Target="MEDIA_DIRS" Default="/data/media" Mode="" Description="Comma-separated container paths to watch" Type="Variable" Display="always" Required="true" Mask="false">/data/media</Config>
   <Config Name="Preferred languages" Target="PREFERRED_LANGUAGES" Default="eng" Mode="" Description="Priority order, e.g. eng or eng,spa" Type="Variable" Display="always" Required="true" Mask="false">eng</Config>
-  <Config Name="Dry run" Target="DRY_RUN" Default="true" Mode="" Description="true = only log what would change. Set false after checking the log." Type="Variable" Display="always" Required="true" Mask="false">true</Config>
+  <Config Name="Dry run" Target="DRY_RUN" Default="true" Mode="" Description="true = only show what would change. Turn off here or in the web UI. A value saved in the web UI takes priority." Type="Variable" Display="always" Required="true" Mask="false">true</Config>
   <Config Name="Plex URL" Target="PLEX_URL" Default="" Mode="" Description="e.g. http://192.168.1.10:32400 (optional: rescans fixed folders)" Type="Variable" Display="always" Required="false" Mask="false"></Config>
   <Config Name="Plex token" Target="PLEX_TOKEN" Default="" Mode="" Description="X-Plex-Token" Type="Variable" Display="always" Required="false" Mask="true"></Config>
   <Config Name="Plex path map" Target="PLEX_PATH_MAP" Default="" Mode="" Description="Only if Plex sees media at a different path: /data/media:/media" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
@@ -22,5 +24,8 @@
   <Config Name="Skip hardlinked" Target="SKIP_HARDLINKED" Default="true" Mode="" Description="true = wait until the torrent is removed, then fix. false = fix now (temporarily doubles disk use while seeding)." Type="Variable" Display="advanced" Required="true" Mask="false">true</Config>
   <Config Name="Scan interval (min)" Target="INTERVAL_MINUTES" Default="60" Mode="" Description="" Type="Variable" Display="advanced" Required="true" Mask="false">60</Config>
   <Config Name="Min file age (min)" Target="MIN_FILE_AGE_MINUTES" Default="30" Mode="" Description="Hourly scan skips files modified more recently than this" Type="Variable" Display="advanced" Required="true" Mask="false">30</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User that owns your media" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group that owns your media" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Trusted proxies" Target="TRUSTED_PROXIES" Default="" Mode="" Description="Address or range of your reverse proxy, if you use one, e.g. 172.18.0.0/16" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="TZ" Target="TZ" Default="America/New_York" Mode="" Description="" Type="Variable" Display="advanced" Required="false" Mask="false">America/New_York</Config>
 </Container>
