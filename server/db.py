@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, media_id INTEGER, path T
   state TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, request TEXT, size INTEGER,
   before TEXT, after TEXT, error TEXT, created REAL, started REAL, finished REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active ON jobs(media_id) WHERE state IN ('queued', 'running');
+CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY, service INTEGER NOT NULL, ref INTEGER NOT NULL, type TEXT NOT NULL, kind TEXT NOT NULL,
+  tmdb INTEGER, tvdb INTEGER, season INTEGER, episode INTEGER, label TEXT, who TEXT, text TEXT, title_id INTEGER, status TEXT NOT NULL,
+  level TEXT, detail TEXT, job TEXT, opened REAL, updated REAL, finished REAL, UNIQUE(service, ref));
+CREATE TABLE IF NOT EXISTS issue_log(id INTEGER PRIMARY KEY, issue INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, time REAL, level TEXT, message TEXT);
+CREATE INDEX IF NOT EXISTS issue_log_issue ON issue_log(issue);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, finished);
 """
 

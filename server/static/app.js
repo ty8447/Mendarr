@@ -22,10 +22,16 @@ const ICONS = {
   library: "M4 4h4v16H4zM10 4h4v16h-4zM17 4l4 15-3 1-4-15z", activity: "M3 12h4l3-8 4 16 3-8h4",
   settings: "M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4", system: "M3 5h18v11H3zM8 20h8M12 16v4",
   search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l5 5", scan: "M20 11a8 8 0 0 0-14-4L3 10M3 4v6h6M4 13a8 8 0 0 0 14 4l3-3M21 20v-6h-6",
+  check: "M5 12.5l4.5 4.5L19 7.5", info: "M12 11v6M12 7h.01",
+  details: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v6M12 7.5h.01",
   x: "M6 6l12 12M18 6L6 18", menu: "M4 6h16M4 12h16M4 18h16", chevron: "M9 6l6 6-6 6", left: "M15 6l-6 6 6 6",
   pause: "M8 5v14M16 5v14", play: "M7 4l13 8-13 8z", out: "M10 4H4v16h6M15 8l4 4-4 4M19 12H9",
   save: "M5 3h11l3 3v15H5zM8 3v5h7V3M8 21v-7h8v7", plus: "M12 5v14M5 12h14", folder: "M3 6h6l2 2h10v11H3z", copy: "M9 9h11v11H9zM5 15H4V4h11v1",
   download: "M12 4v11M7 11l5 5 5-5M4 20h16", wrench: "M14 6a4 4 0 0 0-5 5l-6 6 3 3 6-6a4 4 0 0 0 5-5l-3 3-3-3z",
+  warn: "M12 3l10 18H2zM12 10v5M12 18h.01", eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", link: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+  "eye-off": "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4 3l16 18",
+  issues: "M4 5h16v11H10l-4 4v-4H4zM12 8v3M12 13.5h.01",
+  right: "M9 6l6 6-6 6", disk: "M4 5h16v14H4zM4 14h16M16 17h.01", user: "M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM4 21c0-5 4-7 8-7s8 2 8 7", globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18", history: "M4 5v5h5M4 10a8 8 0 1 1 1 6M12 8v5l3 2",
   bookmark: "M6 3h12v18l-6-5-6 5z", select: "M4 4h16v16H4zM8 12l3 3 5-6",
   tag: "M4 4h8l9 9-8 8-9-9zM8 8h.01", grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z", list: "M4 6h16M4 12h16M4 18h16",
@@ -62,21 +68,34 @@ function ago(t) {
 const when = (t) => (t ? new Date(t * 1000).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: prefs.hour12 }) : "");
 const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
-function toast(text, bad) {
-  const el = h("div", { class: "toast" + (bad ? " bad" : "") }, text);
-  document.getElementById("toasts").append(el);
-  setTimeout(() => el.remove(), bad ? 8000 : 4000);
+// A round status mark: green check, red cross or blue i.
+const MARKS = { ok: "check", bad: "x", info: "info" };
+const statusMark = (kind) => h("span", { class: `status-mark ${kind}` }, icon(MARKS[kind]));
+
+// A popup in the corner. kind: "ok" (done), "info" (started, still going) or "bad" (also true). Pointing at it keeps it open.
+function toast(text, kind = "ok", title) {
+  if (kind === true) kind = "bad";
+  const box = document.getElementById("toasts");
+  const close = () => { el.remove(); if (!box.childElementCount) box.hidePopover(); };
+  const el = h("div", { class: `toast ${kind}` }, statusMark(kind), h("div", { class: "toast-text" }, title && h("b", {}, title), h("span", {}, text)),
+    h("button", { type: "button", class: "btn plain", "aria-label": "Dismiss", onclick: close }, icon("x")),
+    h("i", { class: "toast-time", onanimationend: close }));
+  for (const old of [...box.children]) if (old.querySelector(".toast-text").textContent === el.querySelector(".toast-text").textContent) old.remove(); // the same again
+  while (box.childElementCount > 3) box.firstElementChild.remove();
+  box.append(el);
+  if (box.matches(":popover-open")) box.hidePopover(); // opening it again puts it above a window that was opened since
+  box.showPopover();
 }
 
 async function api(path, method = "GET", data) {
   let res;
   try {
     res = await fetch("api/" + path, {
-      method, headers: { "X-Requested-With": "audiofix", ...(data ? { "Content-Type": "application/json" } : {}) },
+      method, headers: { "X-Requested-With": "mendarr", ...(data ? { "Content-Type": "application/json" } : {}) },
       body: data ? JSON.stringify(data) : undefined,
     });
   } catch {
-    throw new Error("Can't reach plex-audiofix. Is the container running?");
+    throw new Error("Can't reach Mendarr. Is the container running?");
   }
   const out = await res.json().catch(() => ({}));
   if (res.status === 401 && user) {
@@ -193,7 +212,7 @@ function gate(setup, minPassword) {
       }
     },
   },
-  h("div", { class: "brand" }, h("img", { src: "static/icon.svg", alt: "" }), "plex-audiofix"),
+  h("div", { class: "brand" }, h("img", { src: "static/icon.svg", alt: "" }), "Mendarr"),
   setup && h("p", {}, "Create the account that protects this page. There is only one, so do it now rather than leaving it open."),
   h("label", {}, "Username", name),
   h("label", {}, "Password", pass, setup && h("span", { class: "dim" }, `At least ${minPassword} characters`)),
@@ -207,20 +226,23 @@ function gate(setup, minPassword) {
 
 const NAV = [
   ["library", "Library", "library", [["library?kind=movie", "Movies"], ["library?kind=show", "TV Shows"]]],
+  ["wanted/needs_fix", "Wanted", "warn", [["wanted/needs_fix", "Needs Fixing"], ["wanted/hardlinked", "Waiting for Torrent"], ["wanted/no_preferred", "Language Not Found"], ["wanted/error", "Errors"]]],
+  ["issues", "Issues", "issues", [["issues", "Open"], ["issues?filter=attention", "Needs You"], ["issues?filter=done", "Done"]]],
   ["queue", "Activity", "activity", [["queue", "Queue"], ["history", "History"]]],
-  ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
-  ["system/status", "System", "system", [["system/status", "Status"], ["system/tasks", "Tasks"], ["system/backup", "Backup"], ["system/logs", "Logs"]]],
+  ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/issues", "Issues"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
+  ["system/status", "System", "system", [["system/status", "Status"], ["system/tasks", "Tasks"], ["system/backup", "Backup"], ["system/updates", "Updates"], ["system/events", "Events"]]],
 ];
-const SECTION = { library: 0, title: 0, queue: 1, history: 1, settings: 2, system: 3 };
-let side, nowPanel, main, toolbar, queueBadge, healthBadge;
+const SECTION = { library: 0, title: 0, wanted: 1, issues: 2, queue: 3, history: 3, settings: 4, system: 5 };
+let side, nowPanel, main, toolbar, queueBadge, healthBadge, issueBadge;
 
 function frame() {
   nowPanel = h("div", { class: "now" });
   queueBadge = h("span", { class: "badge num", hidden: true });
+  issueBadge = h("span", { class: "badge num", hidden: true });
   healthBadge = h("span", { class: "badge alert num", hidden: true });
   side = h("aside", { class: "side", onclick: (e) => e.target.closest("a") && side.classList.remove("open") },
-    h("a", { class: "brand", href: "#/library" }, h("img", { src: "static/icon.svg", alt: "" }), "plex-audiofix"),
-    h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic, subs]) => h("div", { class: "group" }, h("a", { href: "#/" + to }, icon(ic), label, ic === "activity" && queueBadge, ic === "system" && healthBadge),
+    h("a", { class: "brand", href: "#/library" }, h("img", { src: "static/icon.svg", alt: "" }), "Mendarr"),
+    h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic, subs]) => h("div", { class: "group" }, h("a", { href: "#/" + to }, icon(ic), label, ic === "activity" && queueBadge, ic === "issues" && issueBadge, ic === "system" && healthBadge),
       h("div", { class: "subs" }, subs.map(([sub, name]) => h("a", { href: "#/" + sub, class: "sub" }, name)))))),
     nowPanel);
   main = h("main", {});
@@ -246,7 +268,7 @@ function searchBox() {
         const r = await api(`titles?size=8&q=${encodeURIComponent(q)}`).catch(() => null);
         if (!r || mine !== seq) return;
         at = -1;
-        results.replaceChildren(...(r.items.length ? r.items.map((t) => h("a", { href: `#/title/${t.id}`, onclick: () => { close(); input.value = ""; } },
+        results.replaceChildren(...(r.items.length ? r.items.map((t) => h("a", { href: `#/title/${t.id}`, onclick: () => { close(); input.value = ""; } }, poster(t),
           h("span", { class: "grow" }, t.name, " ", h("span", { class: "dim" }, t.year || "")), h("span", { class: "dim" }, t.kind === "show" ? plural(t.files, "episode") : "Movie")))
           : [h("p", { class: "dim" }, `Nothing matches "${q}".`)]));
         if (r.total > 8) results.append(h("a", { href: `#/library?q=${encodeURIComponent(q)}`, onclick: close }, `Show all ${r.total.toLocaleString()} matches`));
@@ -280,9 +302,9 @@ async function poll() {
       status = await api("status");
       showNow();
       view?.onStatus?.(status);
-      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0]);
+      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0, status.issues]);
       // Redraw lists when something changed, but never under an open dialog.
-      if (signature && s !== signature && view?.live && !document.querySelector("dialog") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
+      if (signature && s !== signature && (typeof view?.live === "function" ? view.live() : view?.live) && !document.querySelector("dialog") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
       if (!document.querySelector("dialog")) signature = s;
     } catch { /* the next poll tries again */ }
   }
@@ -294,6 +316,9 @@ function showNow() {
   const { current: c, scan, queued, paused } = status;
   queueBadge.hidden = !queued && !c;
   queueBadge.textContent = queued + (c ? 1 : 0);
+  issueBadge.hidden = !status.issues.open;
+  issueBadge.textContent = status.issues.open;
+  issueBadge.classList.toggle("alert", status.issues.attention > 0);
   healthBadge.hidden = !status.health;
   healthBadge.textContent = status.health;
   nowPanel.replaceChildren(...(c ? [
@@ -309,6 +334,27 @@ function showNow() {
 const bookmark = (on, what, toggle) => h("button", { type: "button", class: "mark" + (on ? " on" : ""), "aria-pressed": String(!!on), title: on ? `${what} is monitored. Click to stop.` : `${what} isn't monitored. Click to monitor it.`,
   "aria-label": `Monitor ${what}`, onclick: act(toggle) }, icon("bookmark"));
 let picked = null; // ids chosen in select mode, or null
+
+const SORTS = [["name", "Name"], ["year", "Year"], ["added", "Date Added", 1], ["size", "Size on Disk", 1], ["files", "Files", 1], ["attention", "Needs Attention", 1]]; // 1: high to low unless reversed
+const posterOptions = () => ({ size: "medium", title: true, status: true, ...JSON.parse(localStorage.posters || "{}") });
+function optionsDialog() {
+  const o = posterOptions();
+  const set = (k, v) => { o[k] = v; localStorage.posters = JSON.stringify(o); render(true); };
+  const check = (k, label) => h("div", { class: "field" }, h("span", { class: "flabel" }, label), h("label", { class: "check" }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => set(k, e.target.checked) }), h("span", { class: "help" }, `${label} under the poster`)));
+  const d = modal("Poster Options", [h("div", { class: "field" }, h("label", { for: "o-size" }, "Poster Size"), h("select", { id: "o-size", class: "medium", onchange: (e) => set("size", e.target.value) }, [["small", "Small"], ["medium", "Medium"], ["large", "Large"]].map(([v, l]) => h("option", { value: v, selected: o.size === v }, l)))),
+    check("title", "Show Title"), check("status", "Show Status")], [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
+}
+
+// Go to a letter: load the list up to its first title, then scroll there.
+async function jumpTo(index, box) {
+  if (box.children.length <= index) {
+    const at = places.get(location.hash);
+    places.set(location.hash, { ...at, pages: Math.max(Math.ceil((index + 1) / PAGE), at?.pages || 1) });
+    await render(true);
+    box = main.querySelector("[data-rows]");
+  }
+  box?.children[index]?.scrollIntoView({ block: "start" });
+}
 
 const FILTERS = [["", "All"], ["needs_fix", "Needs fixing"], ["hardlinked", "Waiting for torrent"], ["no_preferred", "Language not found"], ["error", "Errors"], ["fixed", "Fixed"], ["manual", "Set by you"], ["unmonitored", "Not monitored"]];
 
@@ -378,15 +424,19 @@ async function libraryView(_, p) {
   const c = status.counts, asTable = localStorage.view === "table";
   const heading = p.q ? `Results for "${p.q}"` : p.kind === "movie" ? "Movies" : p.kind === "show" ? "TV Shows" : "Library";
   const shown = FILTERS.filter(([k]) => !k || k === p.filter || k === "needs_fix" || k === "fixed" || r.filters[k].titles);
-  const rows = asTable ? h("tbody", {}) : h("div", { class: "posters" });
+  const o = posterOptions(), sort = SORTS.find(([k]) => k === p.sort) || SORTS[0], down = p.dir === "desc";
+  const sortBy = (k, natural) => go({ sort: k === "name" ? "" : k, dir: (k === sort[0] ? !down : natural) ? "desc" : "" });
+  const arrow = () => h("span", { class: "arrow" + (down ? " down" : "") }, icon("chevron"));
+  const head = (label, k) => { const natural = SORTS.find(([x]) => x === k)?.[2]; return h("th", { "aria-sort": k === sort[0] ? (down ? "descending" : "ascending") : null }, k ? h("button", { class: "sorter", onclick: () => sortBy(k, natural) }, label, k === sort[0] && arrow()) : label); };
+  const rows = asTable ? h("tbody", { "data-rows": "" }) : h("div", { class: `posters size-${o.size}`, "data-rows": "" });
   const body = !r.items.length ? emptyLibrary(p, go) : asTable ? h("div", { class: "scroll" }, h("table", {},
-    h("thead", {}, h("tr", {}, ["Title", "Year", "Type", "Files", "Status"].map((x) => h("th", {}, x)))),
+    h("thead", {}, h("tr", {}, head("Title", "name"), head("Year", "year"), head("Type"), head("Files", "files"), head("Size", "size"), head("Added", "added"), head("Status", "attention"))),
     rows)) : rows;
   const draw = asTable ? (t) => h("tr", { class: "link", onclick: () => { location.hash = `#/title/${t.id}`; } },
       h("td", {}, h("a", { class: "name", href: `#/title/${t.id}` }, t.name)), h("td", { class: "num" }, t.year || ""), h("td", {}, t.kind === "show" ? "TV show" : "Movie"),
-      h("td", { class: "num" }, t.files), h("td", {}, h("span", { class: "st " + (t.errors ? "bad" : t.todo ? "todo" : t.untagged ? "tag" : "good") }, titleSummary(t))))
+      h("td", { class: "num" }, t.files), h("td", { class: "num nowrap" }, bytes(t.size)), h("td", { class: "nowrap", title: when(t.added) }, ago(t.added)), h("td", {}, h("span", { class: "st " + (t.errors ? "bad" : t.todo ? "todo" : t.untagged ? "tag" : "good") }, titleSummary(t))))
     : (t) => h("a", { class: "poster" + (t.monitored ? "" : " off"), href: `#/title/${t.id}` }, poster(t), split(t),
-      h("div", { class: "meta" }, h("div", { class: "name", title: t.name }, t.name), h("div", { class: "sub" }, [t.year, titleSummary(t)].filter(Boolean).join(", "))));
+      (o.title || o.status) && h("div", { class: "meta" }, o.title && h("div", { class: "name", title: t.name }, t.name), o.status && h("div", { class: "sub" }, [t.year, titleSummary(t)].filter(Boolean).join(", "))));
   const count = h("b", { class: "num" }), recount = () => { count.textContent = `${plural(picked.size, "title")} selected`; };
   const item = (t) => {
     const el = draw(t);
@@ -407,12 +457,14 @@ async function libraryView(_, p) {
   const size = (k) => r.filters[k || "all"], files = size(p.filter in r.filters ? p.filter : "").files;
   return {
     live: !picked, title: heading, tools: [
-      p.filter === "error" && c.error > 0 && tool("wrench", "Check All Errors", async () => { const r = await api("errors/check", "POST", {}); toast(`Checking ${plural(r.checking, "file")}`); poll(); }),
-      tool("scan", "Scan Library", async () => { await api("tasks/scan", "POST", {}); toast("Scan started"); poll(); }),
+      p.filter === "error" && c.error > 0 && tool("wrench", "Check All Errors", async () => { const r = await api("errors/check", "POST", {}); toast(`Checking ${plural(r.checking, "file")}`, "info"); poll(); }),
+      tool("scan", "Scan Library", async () => { await api("tasks/scan", "POST", {}); toast("Scan started", "info"); poll(); }),
       c.needs_fix > 0 && status.dry_run && tool("wrench", `Fix All (${c.needs_fix})`, () => turnOffDryRun()), h("span", { class: "grow" }),
       r.items.length > 0 && tool("select", picked ? "Stop Selecting" : "Select Titles", () => { picked = picked ? null : new Set(); render(true); }),
       tool(asTable ? "grid" : "list", asTable ? "Posters" : "Table", () => { localStorage.view = asTable ? "posters" : "table"; render(true); }),
-      h("select", { class: "short", "aria-label": "Sort by", onchange: (e) => go({ sort: e.target.value }) }, [["name", "Name"], ["added", "Recently Added"], ["attention", "Needs Attention"]].map(([v, l]) => h("option", { value: v, selected: (p.sort || "name") === v }, l)))],
+      !asTable && tool("eye", "Options", () => optionsDialog()),
+      h("select", { class: "short", "aria-label": "Sort by", onchange: (e) => { const [k, , natural] = SORTS.find(([x]) => x === e.target.value); sortBy(k, natural); } }, SORTS.map(([v, l]) => h("option", { value: v, selected: sort[0] === v }, l))),
+      h("button", { class: "btn plain", title: down ? "High to low. Click to reverse." : "Low to high. Click to reverse.", "aria-label": "Reverse the order", onclick: () => go({ dir: down ? "" : "desc" }) }, arrow())],
     nodes: [
       status.dry_run && c.total > 0 && h("div", { class: "notice" }, h("span", { class: "grow" },
         c.needs_fix ? `Dry run is on. ${plural(c.needs_fix, "file")} would be fixed; nothing is changed until you turn it off or fix a file yourself.` : "Dry run is on, so new files won't be fixed automatically."),
@@ -421,7 +473,10 @@ async function libraryView(_, p) {
       picked && h("div", { class: "pickbar" }, count, h("span", { class: "grow" }), h("button", { class: "btn", onclick: setPicked(true) }, "Monitor"), h("button", { class: "btn", onclick: setPicked(false) }, "Stop Monitoring"),
         h("button", { class: "btn plain", onclick: () => { picked = null; render(true); } }, "Cancel")),
       h("div", { class: "filters" }, shown.map(([k, l]) => h("button", { "aria-pressed": String((p.filter || "") === k), title: `${plural(size(k).titles, "title")}, ${plural(size(k).files, "file")}`, onclick: () => go({ filter: k }) }, l, h("span", { class: "num" }, ` ${size(k).titles.toLocaleString()}`)))),
-      body, r.items.length > 0 && endless(r, { path: "titles", params: p, box: rows, draw: item, end: (x) => `${plural(x.total, "title")}, ${plural(files, "file")}` })],
+      body, r.items.length > 0 && endless(r, { path: "titles", params: p, box: rows, draw: item, end: (x) => `${plural(x.total, "title")}, ${plural(files, "file")}` }),
+      r.items.length > 0 && h("div", { class: "legend" }, h("div", {}, [["s-good", "In order"], ["s-todo", "Needs fixing, or waiting for a torrent"], ["s-tag", "Language not found"], ["s-bad", "Error"]].map(([cl, l]) => h("span", {}, h("i", { class: cl }), l))),
+        h("dl", { class: "num" }, [["Titles", size("").titles], ["Files", size("").files], ["Needs Fixing", size("needs_fix").files], ["Errors", size("error").files], ["Fixed", size("fixed").files], ["Not Monitored", size("unmonitored").files], ["Total File Size", bytes(r.size)]].map(([l, v]) => [h("dt", {}, l), h("dd", {}, v.toLocaleString())]))),
+      sort[0] === "name" && r.total > 30 && h("nav", { class: "jump", "aria-label": "Jump to a letter" }, (down ? [..."ZYXWVUTSRQPONMLKJIHGFEDCBA#"] : [..."#ABCDEFGHIJKLMNOPQRSTUVWXYZ"]).map((l) => h("button", { disabled: !(l in r.letters), onclick: () => jumpTo(r.letters[l], rows) }, l)))],
   };
 }
 function emptyLibrary(p, go) {
@@ -454,7 +509,9 @@ async function titleView(id) {
     seasons.set(key, [...(seasons.get(key) || []), f]);
   }
   const todo = t.files.filter((f) => f.status === "needs_fix" && !f.job).length;
-  const unknown = t.files.filter((f) => f.status !== "error" && f.tracks.filter((x) => x.type === "audio" && x.lang === "und").length === 1).length;
+  const unknown = t.files.filter((f) => f.status !== "error" && f.tracks.filter((x) => x.type === "audio" && x.lang === "und").length > 0).length;
+  const open = [...seasons.keys()].every((s) => openSeasons.has(`${id}/${s}`)), total = (files) => bytes(files.reduce((a, f) => a + (f.size || 0), 0));
+  const chip = (ic, text, title) => h("span", { class: "info-chip", title }, icon(ic), text);
   const patch = async (change, said) => { const r = await api(`titles/${id}`, "PATCH", change); toast(r.queued ? `${said}. ${plural(r.queued, "file")} queued.` : said); render(true); };
   const table = (files) => h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["", "File", "Audio, in playing order", "Status", "Size"].map((x, i) => h("th", { class: i === 4 ? "right" : "" }, x)))),
     h("tbody", {}, files.map((f) => h("tr", { class: "link", onclick: () => fileDialog(f.id) },
@@ -463,17 +520,21 @@ async function titleView(id) {
       h("td", {}, lane(f.tracks, t.ranking)), h("td", {}, statusTag(f)), h("td", { class: "right num nowrap" }, bytes(f.size)))))));
   return {
     live: true, title: t.name, tools: [
-      tool("scan", "Scan Again", async () => { await api(`titles/${id}/scan`, "POST", {}); toast("Reading files again"); poll(); }),
+      tool("scan", "Scan Again", async () => { await api(`titles/${id}/scan`, "POST", {}); toast("Reading files again", "info"); poll(); }),
       t.kind === "show" && tool("bookmark", "Monitoring", () => monitoringDialog(t, patch)),
-      unknown > 0 && tool("tag", "Set Language", () => languageDialog(t, unknown)),
+      unknown > 0 && tool("tag", "Set Language", () => languageDialog(t.files, t.name)),
+      tool("history", "History", () => historyDialog(t)),
       todo > 0 && tool("wrench", `Fix ${plural(todo, "File")}`, async () => {
-        if (await confirmDialog(`Fix ${plural(todo, "File")}`, `The audio tracks will be put in the order of your language ranking. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(`${plural(r.queued, "file")} queued`); await poll(); render(true); }
-      })],
+        if (await confirmDialog(`Fix ${plural(todo, "File")}`, `The audio tracks will be put in the order of your language ranking. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(`${plural(r.queued, "file")} queued`, "info"); await poll(); render(true); }
+      }), h("span", { class: "grow" }),
+      t.kind === "show" && seasons.size > 1 && tool("list", open ? "Collapse All" : "Expand All", () => { for (const s of seasons.keys()) openSeasons[open ? "delete" : "add"](`${id}/${s}`); render(true); }),
+      ...[["previous", "left", "Previous"], ["next", "right", "Next"]].map(([k, ic, l]) => tool(ic, l, () => { location.hash = `#/title/${t[k]}`; }, { "data-go": k, disabled: !t[k] }))],
     nodes: [
       h("div", { class: "hero" }, poster(t), h("div", { class: "info" },
-        h("div", {}, h("h1", {}, bookmark(t.monitored, t.name, () => patch({ monitored: !t.monitored }, t.monitored ? "No longer monitored" : "Monitored")), t.name, " ", h("span", { class: "dim" }, t.year || "")), h("p", { class: "path" }, t.path)),
+        h("div", {}, h("h1", {}, bookmark(t.monitored, t.name, () => patch({ monitored: !t.monitored }, t.monitored ? "No longer monitored" : "Monitored")), t.name, " ", h("span", { class: "dim" }, t.year || ""))),
         !t.monitored && h("p", { class: "dim" }, "This title isn't monitored, so its files are never fixed automatically."),
-        (t.original || t.requested_by) && h("p", { class: "dim" }, [t.original && `Original language: ${langName(t.original)}`, t.requested_by && `Requested by ${t.requested_by}`].filter(Boolean).join(", ")),
+        h("div", { class: "info-chips" }, chip("folder", t.path, "Folder"), chip("disk", total(t.files), "Size on disk"), chip("bookmark", t.monitored ? "Monitored" : "Not monitored", "Monitoring"), t.original && chip("globe", langName(t.original), "Original language"), t.requested_by && chip("user", `Requested by ${t.requested_by}`, "Seerr"),
+          t.links.map(([name, to]) => h("a", { class: "info-chip", href: to, target: "_blank", rel: "noreferrer" }, icon("link"), name))),
         h("div", { class: "row" }, h("span", {}, h("span", { class: "dim" }, "Audio ranking: "), (t.languages || t.default_languages).map(langName).join(", "), h("span", { class: "dim" }, t.languages ? " (only for this title)" : ` (${inherited})`)),
           h("button", { class: "btn", onclick: () => rankingDialog(t, inherited, patch) }, "Change")))),
       ...[...seasons].map(([s, files]) => {
@@ -481,7 +542,12 @@ async function titleView(id) {
         const key = `${id}/${s}`, good = files.filter((f) => ["ok", "single_audio", "manual"].includes(f.status)).length;
         if (seasons.size === 1) openSeasons.add(key);
         return h("details", { class: "season", open: openSeasons.has(key), ontoggle: (e) => openSeasons[e.target.open ? "add" : "delete"](key) },
-          h("summary", {}, icon("chevron"), bookmark(files.some((f) => f.monitored), s === 0 ? "Specials" : s == null ? "These files" : `Season ${s}`, () => { const on = !files.some((f) => f.monitored); return patch({ season: s, season_monitored: on }, on ? "Season monitored" : "Season no longer monitored"); }), h("h2", {}, s === 0 ? "Specials" : s == null ? "Other files" : `Season ${s}`), h("span", { class: "st num " + (good === files.length ? "good" : "todo") }, `${good} of ${files.length} in order`)), table(files));
+          h("summary", {}, icon("chevron"), bookmark(files.some((f) => f.monitored), s === 0 ? "Specials" : s == null ? "These files" : `Season ${s}`, () => { const on = !files.some((f) => f.monitored); return patch({ season: s, season_monitored: on }, on ? "Season monitored" : "Season no longer monitored"); }), h("h2", {}, s === 0 ? "Specials" : s == null ? "Other files" : `Season ${s}`), h("span", { class: "count num " + (good === files.length ? "good" : "todo"), title: `${good} of ${files.length} in order` }, `${good} / ${files.length}`), h("span", { class: "dim num" }, total(files)), h("span", { class: "grow" }),
+            files.some((f) => f.status === "needs_fix" && !f.job) && h("button", { class: "btn plain", title: "Fix this season", "aria-label": "Fix this season", onclick: act(async (e) => {
+              e.preventDefault();
+              const ids = files.filter((f) => f.status === "needs_fix" && !f.job).map((f) => f.id);
+              if (await confirmDialog(`Fix ${plural(ids.length, "File")}`, `The audio tracks in this season will be put in the order of your language ranking.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { toast(`${plural((await bulk("fix", ids)).count, "file")} queued`, "info"); await poll(); render(true); }
+            }) }, icon("wrench"))), table(files));
       })],
   };
 }
@@ -555,18 +621,11 @@ function languageRank(ranked, change) {
 
 const languageOptions = (selected) => Object.entries(languages).sort((a, b) => a[1].localeCompare(b[1])).map(([c, n]) => h("option", { value: c, selected: c === selected }, n));
 
-function languageDialog(t, unknown) {
-  const pick = h("select", { class: "medium", "aria-label": "Language" }, h("option", { value: "" }, "Choose a language"), languageOptions());
-  const d = modal("Set Language", [h("p", {}, `${plural(unknown, "file")} in ${t.name} ${unknown === 1 ? "has" : "have"} one audio track that doesn't say which language it is. Choose the language to write it into ${unknown === 1 ? "that file" : "those files"}.`), pick,
-    h("p", { class: "dim" }, "The tracks are put in the order of your ranking at the same time. Each copy is checked before it replaces the original. This happens even while dry run is on, and files that are still seeding get a separate copy."),
-  ], [h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), h("button", { class: "btn primary", onclick: act(async () => {
-    if (!pick.value) throw new Error("Choose a language first.");
-    const r = await api(`titles/${t.id}/language`, "POST", { language: pick.value });
-    d.close();
-    toast(`${plural(r.queued, "file")} queued`);
-    await poll();
-    render(true);
-  }) }, "Write to Files")]);
+async function historyDialog(t) {
+  const r = await api(`history?title=${t.id}&size=200`);
+  const d = modal(`History - ${t.name}`, r.items.length ? h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, ["", "File", "Result", "When"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, r.items.map((j) => h("tr", {}, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, j.path.split("/").pop()), h("td", {}, jobResult(j)), h("td", { class: "nowrap", title: when(j.finished) }, ago(j.finished))))))) : h("p", {}, "Nothing has been changed here yet."),
+  [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
 }
 
 function monitoringDialog(t, patch) {
@@ -597,7 +656,7 @@ function trouble(f, close) {
       if (!await confirmDialog("Download a New Copy", `Sonarr or Radarr will delete ${f.name}, block the release it came from and search for another one. The old file only survives if they have a recycling bin set up.`, "Delete and Search", true)) return;
       const r = await api(`files/${f.id}/redownload`, "POST", {});
       close();
-      toast(r.message);
+      toast(r.message, "info");
       await poll();
       render(true);
     }) }, icon("download"), "Download a New Copy");
@@ -618,7 +677,7 @@ async function fileDialog(id) {
   const apply = h("button", { class: "btn primary", onclick: act(async () => {
     const custom = Object.keys(retag).length || !f.proposed || !same(wanted, proposed);
     await api(`files/${id}/fix`, "POST", custom ? { order: wanted, languages: retag } : {});
-    toast("Queued");
+    toast("Added to the queue", "info");
     d.close();
     await poll();
     render(true);
@@ -662,6 +721,7 @@ async function fileDialog(id) {
 
 // ---- activity ----
 
+const RESULT = { done: "ok", failed: "bad", cancelled: "info", replaced: "info" };
 const SOURCE = { scan: "Scan", webhook: "Sonarr/Radarr", manual: "You" };
 function jobResult(j) {
   if (j.state === "done") return h("span", { class: "lane" }, order(j.before), h("span", { class: "arrow" }, "→"), order(j.after));
@@ -702,11 +762,19 @@ async function queueView(_, p) {
   };
   draw(status);
   return {
-    live: true, onStatus: draw, tools: [tool(status.paused ? "play" : "pause", status.paused ? "Resume" : "Pause Queue", async () => { await api("queue/pause", "POST", { paused: !status.paused }); if (!status.paused && status.current) toast("The current file finishes first"); await poll(); render(true); })], nodes: [
+    live: () => !rows.querySelector(".pick:checked"), onStatus: draw, tools: [tool(status.paused ? "play" : "pause", status.paused ? "Resume" : "Pause Queue", async () => { await api("queue/pause", "POST", { paused: !status.paused }); if (!status.paused && status.current) toast("The current file finishes first", "info"); await poll(); render(true); }),
+      q.items.length > 0 && tool("x", "Remove Selected", async () => {
+        const ids = [...rows.querySelectorAll(".pick:checked")].map((b) => Number(b.value));
+        if (!ids.length) throw new Error("Select some files first.");
+        if (!await confirmDialog(`Remove ${plural(ids.length, "File")}`, "The files stay as they are. Those that were added automatically are also no longer monitored, so the next scan doesn't add them again.", "Remove", true)) return;
+        toast(`${plural((await api("queue/remove", "POST", { ids })).count, "file")} removed from the queue`);
+        await poll();
+        render(true);
+      })], nodes: [
       working,
-      q.items.length > 0 && h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Up next", "Current order", "Added by", "Size", ""].map((x) => h("th", {}, x)))),
+      q.items.length > 0 && h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "markcell" }, h("input", { type: "checkbox", "aria-label": "Select all that are shown", onchange: (e) => rows.querySelectorAll(".pick").forEach((b) => { b.checked = e.target.checked; }) })), ["Up next", "Current order", "Added by", "Size", ""].map((x) => h("th", {}, x)))),
         rows)),
-      q.items.length > 0 && endless(q, { path: "queue", params: p, box: rows, end: (x) => `${plural(x.total, "file")} waiting`, draw: (j) => h("tr", {}, h("td", {}, h("a", { href: `#/title/${j.title_id}`, class: "name" }, j.label), h("div", { class: "path" }, j.path.split("/").pop())), h("td", {}, order(j.before)),
+      q.items.length > 0 && endless(q, { path: "queue", params: p, box: rows, end: (x) => `${plural(x.total, "file")} waiting`, draw: (j) => h("tr", {}, h("td", { class: "markcell" }, h("input", { type: "checkbox", class: "pick", value: String(j.id), "aria-label": `Select ${j.label}` })), h("td", {}, h("a", { href: `#/title/${j.title_id}`, class: "name" }, j.label), h("div", { class: "path" }, j.path.split("/").pop())), h("td", {}, order(j.before)),
           h("td", { class: "nowrap" }, SOURCE[j.source]), h("td", { class: "num nowrap" }, bytes(j.size)), h("td", { class: "right" }, h("button", { class: "btn plain", "aria-label": `Remove ${j.label}`, title: "Remove", onclick: act(() => cancel(j)) }, icon("x")))) })],
   };
 }
@@ -716,11 +784,11 @@ async function historyView(_, p) {
   const go = (c) => { location.hash = url("history", { ...p, ...c }); };
   return {
     live: true, tools: [tool("scan", "Refresh", () => render(true))], nodes: [
-      h("div", { class: "filters" }, [["", "All"], ["failed", "Failed"]].map(([k, l]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => go({ filter: k }) }, l))),
-      r.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["File", "Result", "Added by", "Took", "When"].map((x) => h("th", {}, x)))),
+      h("div", { class: "filters" }, [["", "All"], ["done", "Fixed"], ["failed", "Failed"], ["replaced", "New Copy Requested"], ["cancelled", "Cancelled"]].map(([k, l]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => go({ filter: k }) }, l))),
+      r.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["", "File", "Result", "Added by", "Took", "When"].map((x) => h("th", {}, x)))),
         rows))
-        : h("div", { class: "empty" }, h("h2", {}, p.filter ? "No failures" : "Nothing fixed yet"), h("p", {}, "Every file that gets rewritten is listed here with its audio order before and after.")),
-      r.items.length > 0 && endless(r, { path: "history", params: p, box: rows, end: (x) => plural(x.total, "result"), draw: (j) => h("tr", { class: "link", onclick: () => (j.media_id ? fileDialog(j.media_id) : null) }, h("td", {}, h("a", { href: `#/title/${j.title_id}`, onclick: (e) => e.stopPropagation() }, j.label), h("div", { class: "path" }, j.path.split("/").pop())),
+        : h("div", { class: "empty" }, h("h2", {}, p.filter ? "Nothing here" : "Nothing fixed yet"), h("p", {}, "Every file that gets rewritten is listed here with its audio order before and after.")),
+      r.items.length > 0 && endless(r, { path: "history", params: p, box: rows, end: (x) => plural(x.total, "result"), draw: (j) => h("tr", { class: "link", onclick: () => (j.media_id ? fileDialog(j.media_id) : null) }, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, h("a", { href: `#/title/${j.title_id}`, onclick: (e) => e.stopPropagation() }, j.label), h("div", { class: "path" }, j.path.split("/").pop())),
           h("td", {}, jobResult(j)), h("td", { class: "nowrap" }, SOURCE[j.source]), h("td", { class: "num nowrap" }, j.started ? duration(j.finished - j.started) : ""), h("td", { class: "nowrap", title: when(j.finished) }, ago(j.finished))) })],
   };
 }
@@ -733,7 +801,7 @@ function browser(agent) {
 
 // ---- routing ----
 
-const VIEWS = { library: libraryView, title: titleView, queue: queueView, history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
+const VIEWS = { library: libraryView, title: titleView, wanted: (page) => wantedView(page), issues: (arg, p) => issuesView(arg, p), queue: queueView, history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
 
 async function render(quiet) {
   const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
@@ -745,7 +813,7 @@ async function render(quiet) {
   if (here !== "library") picked = null;
   resume = places.get(location.hash)?.pages || 1;
   shownHash = location.hash;
-  const kind = new URLSearchParams(query).get("kind"), target = "#/" + (here === "library" && kind ? `library?kind=${kind}` : here === "system" ? `system/${arg || "status"}` : arg && here === "settings" ? `settings/${arg}` : here);
+  const kind = new URLSearchParams(query).get("kind"), issueFilter = ["attention", "done"].find((f) => new URLSearchParams(query).get("filter") === f), target = "#/" + (here === "library" && kind ? `library?kind=${kind}` : here === "issues" && issueFilter ? `issues?filter=${issueFilter}` : here === "system" ? `system/${arg || "status"}` : here === "wanted" ? `wanted/${arg || "needs_fix"}` : arg && here === "settings" ? `settings/${arg}` : here);
   side.querySelectorAll(".group").forEach((g, i) => {
     g.classList.toggle("open", i === SECTION[here]);
     g.querySelectorAll("a").forEach((a) => (a.getAttribute("href") === target ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
@@ -758,7 +826,7 @@ async function render(quiet) {
     toolbar.hidden = !tools.length;
     toolbar.replaceChildren(...tools);
     main.replaceChildren(...v.nodes.flat().filter(Boolean));
-    document.title = `${v.title || here[0].toUpperCase() + here.slice(1)} - plex-audiofix`;
+    document.title = `${v.title || here[0].toUpperCase() + here.slice(1)} - Mendarr`;
     if (!quiet) scrollTo(0, back?.y || 0);
   } catch (e) {
     if (mine !== renderId || !user || quiet) return;
@@ -784,6 +852,19 @@ addEventListener("hashchange", async () => {
   render();
 });
 addEventListener("beforeunload", (e) => view?.dirty?.() && e.preventDefault());
+
+const SHORTCUTS = [["?", "Show this list"], ["S or /", "Search"], ["L", "Library"], ["W", "Wanted"], ["I", "Issues"], ["Q", "Queue"], ["Left and Right", "Previous and next title"], ["Esc", "Close a window"]];
+addEventListener("keydown", (e) => {
+  if (!user || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input:not([type=checkbox]), select, textarea, .rank") || document.querySelector("dialog")) return;
+  const key = e.key.toLowerCase(), go = { l: "#/library", w: "#/wanted/needs_fix", i: "#/issues", q: "#/queue" }[key];
+  if (key === "?") {
+    const d = modal("Keyboard Shortcuts", h("table", { class: "dense" }, h("tbody", {}, SHORTCUTS.map(([k, text]) => h("tr", {}, h("td", {}, h("kbd", {}, k)), h("td", {}, text))))), [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
+  } else if (key === "/" || key === "s") document.querySelector(".search input").focus();
+  else if (go) location.hash = go;
+  else if (key === "arrowleft" || key === "arrowright") document.querySelector(`[data-go=${key === "arrowleft" ? "previous" : "next"}]`)?.click();
+  else return;
+  e.preventDefault();
+});
 
 // Theme is remembered in the browser too, so the sign-in page matches.
 function applyTheme() {

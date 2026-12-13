@@ -15,7 +15,7 @@ TYPES = {
     "sonarr": dict(label="Sonarr", group="arr", port=8989, hint="In Sonarr: Settings > General.", does=["Original Language", "Rescan After Fix"]),
     "radarr": dict(label="Radarr", group="arr", port=7878, hint="In Radarr: Settings > General.", does=["Original Language", "Rescan After Fix"]),
     "seerr": dict(label="Seerr", group="requests", port=5055, hint="Also works with Jellyseerr and Overseerr. The key is in Settings > General.",
-                  does=["Requested Titles First"]),
+                  does=["Reported Issues", "Requested Titles First"]),
 }
 NAMES = {name.lower(): code for code, (name, _) in LANGUAGES.items()} | {"flemish": "dut", "portuguese (brazil)": "por", "spanish (latino)": "spa"}
 PAGE = 500
@@ -68,6 +68,7 @@ def save(data, sid=None):
 def delete(sid):
     with db.transaction():
         db.run("DELETE FROM services WHERE id=?", sid)
+        db.run("DELETE FROM issues WHERE service=?", sid)
         db.run("UPDATE titles SET art=NULL WHERE art LIKE ?", f"s{int(sid)}:%")
         if not db.value("SELECT 1 FROM services WHERE type='seerr'"):
             db.run("UPDATE titles SET requested_by=NULL")
@@ -77,7 +78,7 @@ def delete(sid):
 
 def call(s, path, data=None, raw=False, timeout=60, method=None):
     if s["type"] == "jellyfin":
-        headers = {"Authorization": f'MediaBrowser Client="plex-audiofix", Token="{quote(s["api_key"])}"'}
+        headers = {"Authorization": f'MediaBrowser Client="Mendarr", Token="{quote(s["api_key"])}"'}
     else:
         headers = {"X-Emby-Token" if s["type"] == "emby" else "X-Api-Key": s["api_key"]}
     headers["Accept"] = "*/*" if raw else "application/json"
@@ -134,7 +135,7 @@ def load(s):
         for r in call(s, "/api/v3/" + ("series" if s["type"] == "sonarr" else "movie"), timeout=120):
             if isinstance(r.get("path"), str):
                 original = NAMES.get(str((r.get("originalLanguage") or {}).get("name")).lower())
-                out.append(dict(path=here(r["path"]), ref=_number(r.get("id")), tmdb=_number(r.get("tmdbId")), tvdb=_number(r.get("tvdbId")), original=original))
+                out.append(dict(path=here(r["path"]), ref=_number(r.get("id")), slug=str(r.get("titleSlug") or ""), tmdb=_number(r.get("tmdbId")), tvdb=_number(r.get("tvdbId")), original=original))
     elif s["type"] in ("jellyfin", "emby"):
         start = 0
         while True:
@@ -165,6 +166,21 @@ def load(s):
             start += 100
             if len(page) < 100:
                 break
+    return out
+
+
+def links(title, data):
+    """-> [(name, address)] of pages about a title elsewhere."""
+    out = []
+    for s in all():
+        if TYPES[s["type"]]["group"] == "arr":
+            slug = next((f["slug"] for f in data.get(s["id"], []) if f["path"] == title["path"] and re.fullmatch(r"[\w-]+", f["slug"])), None)
+            if slug:
+                out.append((s["name"], f"{s['url']}/{'series' if s['type'] == 'sonarr' else 'movie'}/{slug}"))
+    if title["tmdb"]:
+        out.append(("TMDb", f"https://www.themoviedb.org/{'tv' if title['kind'] == 'show' else 'movie'}/{title['tmdb']}"))
+    if title["tvdb"] and title["kind"] == "show":
+        out.append(("TheTVDB", f"https://thetvdb.com/dereferrer/series/{title['tvdb']}"))
     return out
 
 

@@ -1,34 +1,45 @@
-"""Web UI, JSON API and the Sonarr/Radarr webhook."""
-import hmac, json, logging, os, shutil, time, urllib.error, zlib
-from urllib.parse import quote
+"""Web UI, JSON API and the webhooks."""
+import fnmatch, functools, hmac, json, logging, os, platform, re, shutil, sqlite3, subprocess, time, urllib.error, zlib
+from urllib.parse import quote, urlsplit
 
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, backup, config, connections, db, media, services
+from . import auth, backup, config, connections, db, issues, media, services
 from .engine import engine, health, log_buffer, plex, plex_ready
 
-log = logging.getLogger("audiofix")
+log = logging.getLogger("mendarr")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 app = Flask(__name__, static_folder=None)
 app.config.update(MAX_CONTENT_LENGTH=4 * 1024 * 1024)
 app.json.sort_keys = False
 
 PUBLIC = {"index", "static_file", "ping", "session", "setup", "login"}
-WEBHOOKS = {"webhook", "legacy_webhook"}  # check the API key themselves
+WEBHOOKS = {"webhook", "legacy_webhook", "seerr_webhook"}  # check the API key themselves
 KEY_ALLOWED = {"summary"}  # reachable with the API key instead of a login (dashboards such as Homepage)
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 
+def host_allowed(allowed):
+    """An empty list allows every host. This stops other web sites from posing as this app under a name of their own."""
+    try:
+        host = urlsplit("//" + request.host).hostname or ""
+    except ValueError:
+        return False
+    return not allowed or host in ("localhost", "127.0.0.1", "::1") or any(fnmatch.fnmatchcase(host, a) for a in allowed)
+
+
 @app.before_request
 def guard():
+    if not host_allowed(config.get("allowed_hosts")):
+        abort(400, "This address isn't in Allowed Hosts.")
     g.ip, g.https = auth.client(request.environ)
     g.token, g.user = request.cookies.get(auth.COOKIE), None
     if request.endpoint is None or request.endpoint in WEBHOOKS:
         return
     # Browsers can't send this header cross-site without permission, so other pages can't act as the signed-in user.
-    if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("X-Requested-With") != "audiofix":
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("X-Requested-With") != "mendarr":
         abort(403, "Missing X-Requested-With header.")
     g.user = auth.session_user(g.token)
     if request.endpoint not in PUBLIC and not g.user and not (request.endpoint in KEY_ALLOWED and has_api_key()):
@@ -195,8 +206,8 @@ FILTERS = {
     "hardlinked": "m.status='hardlinked'", "fixed": "m.fixed_at IS NOT NULL", "manual": "m.status='manual'",
     "unmonitored": "(m.monitored=0 OR t.monitored=0)",
 }
-SORTS = {"name": "t.name COLLATE NOCASE, t.year", "added": "t.added DESC, t.id DESC",
-         "attention": "errors DESC, todo DESC, untagged DESC, t.name COLLATE NOCASE"}
+SORTS = {"name": "t.name COLLATE NOCASE {0}, t.year {0}", "year": "t.year {0}", "added": "t.added {0}, t.id {0}", "size": "size {0}", "files": "files {0}",
+         "attention": "errors {0}, todo {0}, untagged {0}"}
 JOB = "(SELECT state FROM jobs j WHERE j.media_id=m.id AND j.state IN ('queued','running')) job"
 
 
@@ -214,20 +225,29 @@ def titles():
     # How many titles and files each filter would show, for the same search.
     each = ", ".join(f"COUNT(DISTINCT CASE WHEN {f} THEN t.id END) t_{k}, COUNT(CASE WHEN {f} THEN 1 END) f_{k}" for k, f in {"all": "1", **FILTERS}.items())
     found = db.one(f"SELECT {each} FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where)}", *args)
+    total_size = db.value(f"SELECT SUM(m.size) FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where)}", *args)
     filters = {k: dict(titles=found[f"t_{k}"], files=found[f"f_{k}"]) for k in ("all", *FILTERS)}
     if f := FILTERS.get(request.args.get("filter", "")):
         where.append(f)
     sql = (f"FROM titles t JOIN media m ON m.title_id=t.id WHERE t.id IN (SELECT t.id FROM titles t JOIN media m ON m.title_id=t.id "
            f"WHERE {' AND '.join(where)}) GROUP BY t.id")
     total = db.value(f"SELECT COUNT(*) FROM (SELECT t.id {sql})", *args)
+    sort = request.args.get("sort") if request.args.get("sort") in SORTS else "name"
+    down = request.args.get("dir") == "desc"
+    order = SORTS[sort].format("DESC" if down else "ASC")
+    letters = {}  # first place of each letter, for the A-Z bar
+    if sort == "name" and page == 1:
+        for i, r in enumerate(db.rows(f"SELECT t.name {sql} ORDER BY {order}, t.id", *args)):
+            first = r["name"][:1].upper()
+            letters.setdefault(first if "A" <= first <= "Z" else "#", i)
     found = db.rows(
-        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, t.art, t.requested_by, COUNT(*) files, "
+        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, t.art, t.requested_by, t.added, COUNT(*) files, SUM(m.size) size, "
         "SUM(m.status IN ('ok','single_audio','manual')) good, SUM(m.status IN ('needs_fix','hardlinked')) todo, "
         f"SUM(m.status='error') errors, SUM(m.status='no_preferred') untagged {sql} "
-        f"ORDER BY {SORTS.get(request.args.get('sort'), SORTS['name'])} LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
+        f"ORDER BY {order}, t.name COLLATE NOCASE, t.id LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
     for t in found:
         t["languages"] = json.loads(t["languages"] or "null")
-    return jsonify(items=found, total=total, page=page, pages=max(1, -(-total // size)), filters=filters)
+    return jsonify(items=found, total=total, page=page, pages=max(1, -(-total // size)), filters=filters, size=total_size or 0, letters=letters)
 
 
 def file_json(m):
@@ -251,9 +271,12 @@ def title(tid):
     files = [file_json(m) for m in db.rows(f"SELECT m.*, {JOB} FROM media m WHERE title_id=? ORDER BY season, episode, path", tid)]
     rules = config.Rules()
     inherited, folder = rules.inherited(t["path"])
+    beside = db.one("SELECT * FROM (SELECT id, LAG(id) OVER w previous, LEAD(id) OVER w next FROM titles t WHERE EXISTS (SELECT 1 FROM media WHERE title_id=t.id) "
+                    "WINDOW w AS (ORDER BY name COLLATE NOCASE, year, id)) WHERE id=?", tid) or {}
     return jsonify({**{k: t[k] for k in ("id", "name", "year", "kind", "path", "monitored", "added", "art", "original", "requested_by")},
                     "languages": json.loads(t["languages"] or "null"), "default_languages": inherited, "default_from": folder,
-                    "ranking": rules.ranking(t["path"], t["languages"], t["original"]),
+                    "ranking": rules.ranking(t["path"], t["languages"], t["original"]), "previous": beside.get("previous"), "next": beside.get("next"),
+                    "links": services.links(t, engine.service_data),
                     "files": files})
 
 
@@ -306,15 +329,6 @@ def fix_title(tid):
         except ValueError:
             pass  # already running
     return jsonify(queued=n)
-
-
-@app.post("/api/titles/<int:tid>/language")
-def tag_title(tid):
-    title_or_404(tid)
-    language = body().get("language")
-    if not isinstance(language, str) or language not in media.LANGUAGES:
-        abort(400, "Choose a language from the list.")
-    return jsonify(queued=engine.tag_unknown(tid, language))
 
 
 @app.post("/api/titles/<int:tid>/scan")
@@ -370,6 +384,53 @@ def poster(tid):
     if not image:
         abort(404, "No poster.")
     return Response(image, mimetype=image_type(image), headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/files")
+def files():
+    """Single files with one status, for the Wanted pages."""
+    page, size, f = page_number(), page_size(), FILTERS.get(request.args.get("filter", "")) or abort(400, "Choose a filter.")
+    sql = f"FROM media m JOIN titles t ON t.id=m.title_id WHERE {f}"
+    order = "ORDER BY t.name COLLATE NOCASE, t.id, m.season, m.episode, m.path"
+    rules = config.Rules()
+    items = [{**file_json(m), "title": m["title"], "year": m["year"], "title_monitored": m["title_monitored"], "ranking": rules.ranking(m["path"], m["languages"], m["original"])}
+             for m in db.rows(f"SELECT m.*, {JOB}, t.name title, t.year, t.languages, t.original, t.monitored title_monitored {sql} {order} LIMIT ? OFFSET ?", size, (page - 1) * size)]
+    ids = [r["id"] for r in db.rows(f"SELECT m.id {sql} {order}")]
+    return jsonify(items=items, total=len(ids), page=page, ids=ids if page == 1 else None)
+
+
+@app.post("/api/files/bulk")
+def bulk():
+    """Do one thing to many files."""
+    data = body()
+    ids, action = data.get("ids"), data.get("action")
+    if not isinstance(ids, list) or not 0 < len(ids) <= 50_000 or not all(type(i) is int for i in ids):
+        abort(400, "Select some files first.")
+    if action == "fix":
+        n = 0
+        for i in ids:
+            try:
+                engine.request_fix(i)
+                n += 1
+            except ValueError:
+                pass  # changed, or being fixed right now
+        return jsonify(count=n)
+    if action == "check":
+        known = [i for i in ids if db.value("SELECT 1 FROM media WHERE id=?", i)]
+        for i in known[:5000]:
+            engine.check(i)
+        return jsonify(count=len(known))
+    if action in ("monitor", "unmonitor"):
+        with db.transaction():
+            n = sum(db.run("UPDATE media SET monitored=? WHERE id=?", int(action == "monitor"), i).rowcount for i in ids)
+        engine.evaluate()
+        return jsonify(count=n)
+    if action == "language":
+        given = data.get("languages")
+        if not isinstance(given, list) or not any(given) or not all(isinstance(x, str) and (not x or x in media.LANGUAGES) for x in given):
+            abort(400, "Choose a language from the list.")
+        return jsonify(count=engine.tag_unknown(ids, given))
+    abort(400, "Unknown action.")
 
 
 @app.get("/api/files/<int:fid>")
@@ -482,12 +543,13 @@ def status():
     return jsonify(current=cur, queued=queued(), paused=bool(config.internal("paused")), scan=engine.scan,
                    checking=engine.intake.qsize() + engine.to_check.qsize(), dry_run=config.get("dry_run"), counts=counts(),
                    posters=db.value("SELECT COUNT(*) FROM titles WHERE art!=''"),
+                   issues={**issues.counts(), "rev": engine.repairs.rev},
                    health=len([h for h in health() if h["level"] != "info"]))
 
 
 @app.get("/api/summary")
 def summary():
-    return jsonify(**counts(), queued=queued(), running=bool(engine.current))
+    return jsonify(**counts(), queued=queued(), running=bool(engine.current), issues=issues.counts())
 
 
 @app.get("/api/queue")
@@ -503,6 +565,14 @@ def cancel(job_id):
     return jsonify(ok=True) if engine.cancel(job_id) else abort(404, "That job already finished.")
 
 
+@app.post("/api/queue/remove")
+def cancel_many():
+    ids = body().get("ids")
+    if not isinstance(ids, list) or not all(type(i) is int for i in ids):
+        abort(400, "Select some files first.")
+    return jsonify(count=sum(engine.cancel(i) for i in ids[:50_000]))
+
+
 @app.post("/api/queue/pause")
 def pause():
     config.set_internal("paused", body().get("paused") is True)
@@ -513,10 +583,14 @@ def pause():
 @app.get("/api/history")
 def history():
     page, size = page_number(), page_size()
-    where = "finished IS NOT NULL" + (" AND state='failed'" if request.args.get("filter") == "failed" else "")
+    where, args = "finished IS NOT NULL", []
+    if (state := request.args.get("filter")) in ("done", "failed", "cancelled", "replaced"):
+        where, args = where + " AND state=?", [state]
+    if title := request.args.get("title", 0, int):
+        where, args = where + " AND title_id=?", [*args, title]
     items = db.rows("SELECT id, media_id, title_id, label, path, state, source, size, before, after, error, started, finished "
-                    f"FROM jobs WHERE {where} ORDER BY finished DESC LIMIT ? OFFSET ?", size, (page - 1) * size)
-    return paged(db.value(f"SELECT COUNT(*) FROM jobs WHERE {where}"), size, page, items)
+                    f"FROM jobs WHERE {where} ORDER BY finished DESC, id DESC LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
+    return paged(db.value(f"SELECT COUNT(*) FROM jobs WHERE {where}", *args), size, page, items)
 
 
 # ---- settings ----
@@ -538,16 +612,21 @@ def save_settings():
     changes, reset = data.get("changes", {}), data.get("reset", [])
     if not isinstance(changes, dict) or not isinstance(reset, list) or not all(isinstance(k, str) for k in reset):
         abort(400, "Expected changes and reset.")
+    hosts = changes.get("allowed_hosts")
+    if isinstance(hosts, list) and any(hosts) and all(isinstance(x, str) for x in hosts) and not host_allowed([x.strip().lower() for x in hosts]):
+        return jsonify(error="Some settings need another look.", fields=dict(allowed_hosts="Add the address you are using right now as well, or you would lock yourself out.")), 400
     if errors := config.save(changes, reset):
         return jsonify(error="Some settings need another look.", fields=errors), 400
     log.info("settings changed: %s", ", ".join([*changes, *(f"{k} (back to container value)" for k in reset)]) or "nothing")
-    logging.getLogger("audiofix").setLevel(config.get("log_level").upper())
+    logging.getLogger("mendarr").setLevel(config.get("log_level").upper())
     if "media_dirs" in {*changes, *reset}:
         engine.folders_changed.set()  # before scan_now, so the scan that is running stops and a new one follows
         engine.enforce_folders()
     n = engine.evaluate()
     if {"media_dirs", "min_file_age_minutes"} & {*changes, *reset}:
         engine.scan_now.set()
+    if any(k.startswith("issue") for k in (*changes, *reset)):
+        engine.repairs.check_now()
     if {"plex_url", "plex_token", "plex_path_map"} & {*changes, *reset}:
         engine.art_due = 0
         engine.art_now.set()
@@ -618,7 +697,7 @@ def test_connection(cid=None):
     except ValueError as e:
         abort(400, str(e))
     try:
-        connections.deliver(kind, cfg, "test", "plex-audiofix: this is a test message.")
+        connections.deliver(kind, cfg, "test", "Mendarr: this is a test message.")
     except Exception as e:
         abort(400, f"Sending failed: {connections.explain(e)}.")
     return jsonify(message="Sent. Check that it arrived.")
@@ -633,6 +712,8 @@ def service_or_404(sid):
 def services_changed():
     engine.service_due = 0
     engine.art_now.set()
+    engine.repairs.notes_due = 0
+    engine.repairs.check_now()
 
 
 @app.get("/api/services")
@@ -748,6 +829,26 @@ def delete_backup(name):
     return jsonify(ok=True)
 
 
+@functools.lru_cache
+def tool_version(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.splitlines()[0][:80]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return "not installed"
+
+
+@app.get("/api/updates")
+def updates():
+    with open(os.path.join(os.path.dirname(STATIC), "changelog.json"), encoding="utf-8") as f:
+        return jsonify(version=config.VERSION, newer=engine.newer, checking=config.get("check_updates"), changes=json.load(f))
+
+
+@app.post("/api/updates/check")
+def check_updates():
+    engine.look_for_update()
+    return jsonify(newer=engine.newer)
+
+
 @app.get("/api/system")
 def system():
     disks = []
@@ -757,12 +858,86 @@ def system():
             disks.append(dict(path=d, free=u.free, total=u.total))
         except OSError:
             pass
-    return jsonify(version=config.VERSION, health=health(), disks=disks, scan=engine.scan)
+    about = {"Version": config.VERSION, "Uptime": int(time.time() - engine.started), "Python": platform.python_version(), "SQLite": sqlite3.sqlite_version,
+             "mkvmerge": tool_version("mkvmerge", "--version"), "FFmpeg": tool_version("ffmpeg", "-version").partition(" Copyright")[0],
+             "Runs As": f"{os.geteuid()}:{os.getegid()}" if hasattr(os, "geteuid") else "", "Database": db._path, "Database Size": os.path.getsize(db._path)}
+    return jsonify(version=config.VERSION, health=health(), disks=disks, scan=engine.scan, about=about)
+
+
+@app.delete("/api/logs")
+def clear_logs():
+    log_buffer.lines.clear()
+    return jsonify(ok=True)
 
 
 @app.get("/api/logs")
 def logs():
     return jsonify(list(log_buffer.lines)[-500:][::-1])
+
+
+# ---- reported issues ----
+
+ISSUE_FILTERS = {"": "i.status NOT IN ('resolved', 'closed')", "working": "i.status IN ('searching', 'fixing', 'imported')",
+                 "attention": "i.status IN ('blocked', 'gave_up')", "done": "i.status IN ('resolved', 'closed')"}
+
+
+def issue_json(i):
+    progress = engine.repairs.progress.get(i["id"]) if i["status"] == "searching" else None
+    if i["status"] == "fixing" and engine.current and engine.current.get("title_id") == i["title_id"] and engine.current.get("total"):
+        progress = (min(1, engine.current["done"] / engine.current["total"]), "")
+    return {**{k: i[k] for k in ("id", "type", "kind", "label", "who", "text", "title_id", "art", "status", "level", "detail", "opened", "finished")},
+            "progress": dict(part=progress[0], left=progress[1]) if progress else None}
+
+
+@app.get("/api/issues")
+def list_issues():
+    page, size, where = page_number(), page_size(), ISSUE_FILTERS.get(request.args.get("filter", "")) or abort(400, "Unknown filter.")
+    items = db.rows(f"SELECT i.*, t.art FROM issues i LEFT JOIN titles t ON t.id=i.title_id WHERE {where} ORDER BY i.finished DESC, "
+                    "CASE WHEN i.status IN ('searching', 'fixing', 'imported') THEN 0 WHEN i.status IN ('blocked', 'gave_up') THEN 1 ELSE 2 END, i.opened DESC, i.id "
+                    "LIMIT ? OFFSET ?", size, (page - 1) * size)
+    return jsonify(items=[issue_json(i) for i in items], total=db.value(f"SELECT COUNT(*) FROM issues i WHERE {where}"), page=page, counts=issues.counts(),
+                   connected=any(s["type"] == "seerr" for s in services.all()), auto=config.get("issues_auto"),
+                   last_check=engine.repairs.last_check, errors=list(engine.repairs.errors.values()))
+
+
+def issue_or_404(iid):
+    return db.one("SELECT i.*, t.art FROM issues i LEFT JOIN titles t ON t.id=i.title_id WHERE i.id=?", iid) or abort(404, "That issue no longer exists.")
+
+
+@app.get("/api/issues/<int:iid>")
+def one_issue(iid):
+    i = issue_or_404(iid)
+    s = services.get(i["service"])
+    reorder = i["title_id"] and db.value("SELECT 1 FROM media WHERE title_id=? AND status='needs_fix' AND (?=0 OR season=?) AND (?=0 OR episode=?)",
+                                         i["title_id"], i["season"] or 0, i["season"], i["episode"] or 0, i["episode"])
+    whole = i["kind"] == "show" and not i["season"] and not re.search(r"\bS\d{1,3}\s*E\d{1,3}\b", i["text"] or "", re.I)
+    return jsonify(**issue_json(i), reorder=bool(reorder), whole_show=whole, url=f"{s['url']}/issues/{i['ref']}" if s else None,
+                   log=db.rows("SELECT time, level, message FROM issue_log WHERE issue=? ORDER BY id DESC LIMIT 200", iid))
+
+
+@app.post("/api/issues/check")
+def check_issues():
+    engine.repairs.check_now()
+    return jsonify(ok=True)
+
+
+@app.post("/api/issues/<int:iid>/start")
+def start_issue(iid):
+    data = body()
+    if issue_or_404(iid)["status"] in (*issues.WORKING, *issues.DONE):
+        abort(409, "This issue is already being worked on, or done.")
+    if data.get("how") not in ("order", "search"):
+        abort(400, "Choose what to do.")
+    engine.repairs.ask("begin", iid, how=data["how"], whole_show=data.get("whole_show") is True)
+    return jsonify(ok=True)
+
+
+@app.post("/api/issues/<int:iid>/stop")
+@app.post("/api/issues/<int:iid>/resolve")
+def end_issue(iid):
+    issue_or_404(iid)
+    engine.repairs.ask(request.path.rpartition("/")[2], iid)
+    return jsonify(ok=True)
 
 
 # ---- Sonarr/Radarr ----
@@ -780,14 +955,32 @@ def find_paths(o):
 def webhook():
     if config.get("webhook_require_key") and not has_api_key():
         log.warning("webhook from %s rejected: missing or wrong API key", g.ip)
-        abort(401, "Missing or wrong API key. Copy the webhook address from plex-audiofix > Settings > Connect.")
+        abort(401, "Missing or wrong API key. Copy the webhook address from Mendarr > Settings > Connect.")
     data = request.get_json(force=True, silent=True)
     roots, mapping = config.roots(), config.get("arr_path_map")
     paths = [os.path.normpath(p) for p in (config.remap(p, mapping) for p in find_paths(data)) if config.inside(p, roots)]
     for p in dict.fromkeys(paths):
         engine.submit(p, "webhook")
+    if isinstance(data, dict) and str(data.get("eventType")).lower() not in ("grab", "test"):
+        engine.repairs.file_arrived()
     log.info("webhook %r: checking %s", str(data.get("eventType"))[:40] if isinstance(data, dict) else None, paths[:20] or "nothing")
     return jsonify(checking=len(paths))
+
+
+@app.post("/api/webhook/seerr")
+def seerr_webhook():
+    """Only says that something happened. The issue itself is read from Seerr, so nothing in here needs to be trusted."""
+    if not has_api_key():
+        log.warning("Seerr webhook from %s rejected: missing or wrong API key", g.ip)
+        abort(401, "Missing or wrong API key. Copy the address from Mendarr > Settings > Connect > Seerr.")
+    data = request.get_json(force=True, silent=True)
+    data = data if isinstance(data, dict) else {}
+    kind = str(data.get("notification_type") or "").upper()
+    if kind in ("ISSUE_CREATED", "ISSUE_REPORTED", "ISSUE_REOPENED", "ISSUE_RESOLVED"):
+        issue = data.get("issue") if isinstance(data.get("issue"), dict) else {}
+        engine.repairs.check_now(reopened=issues.number(issue.get("issue_id")) if kind == "ISSUE_REOPENED" else None)
+    log.info("Seerr webhook: %s", kind[:40] or "no notification type")
+    return jsonify(ok=True)
 
 
 @app.post("/")

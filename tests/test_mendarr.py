@@ -1,5 +1,5 @@
 """End-to-end tests on small generated media files. Needs ffmpeg and mkvmerge: run them inside the container with
-docker run --rm -v "$PWD/tests:/app/tests" --entrypoint python3 plex-audiofix -m unittest discover -s /app/tests -v
+docker run --rm -v "$PWD/tests:/app/tests" --entrypoint python3 mendarr -m unittest discover -s /app/tests -v
 """
 import io, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest, zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -69,7 +69,7 @@ class Case(unittest.TestCase):
 
     def client(self, signed_in=True):
         c = web.app.test_client()
-        c.environ_base["HTTP_X_REQUESTED_WITH"] = "audiofix"
+        c.environ_base["HTTP_X_REQUESTED_WITH"] = "mendarr"
         if signed_in:
             url = "/api/setup" if auth.setup_needed() else "/api/login"
             self.assertEqual(c.post(url, json=dict(username="cole", password=PASSWORD)).status_code, 200)
@@ -351,7 +351,7 @@ class Security(Case):
         for rule in web.app.url_map.iter_rules():
             if rule.endpoint in web.PUBLIC:
                 continue
-            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1").replace("<int:cid>", "1").replace("<int:sid>", "1").replace("<name>", "scan")
+            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1").replace("<int:cid>", "1").replace("<int:sid>", "1").replace("<int:iid>", "1").replace("<name>", "scan")
             for method in rule.methods - {"HEAD", "OPTIONS"}:
                 self.assertEqual(c.open(url, method=method, json={}).status_code, 401, f"{method} {url}")
 
@@ -750,7 +750,7 @@ class Services(Case):
         self.assertEqual(len(app.asked("GET /api/v3/series")), lookups)  # once an hour is enough
 
     def test_jellyfin_and_emby(self):
-        for kind, header, value in (("jellyfin", "Authorization", 'MediaBrowser Client="plex-audiofix", Token="k3y"'), ("emby", "X-Emby-Token", "k3y")):
+        for kind, header, value in (("jellyfin", "Authorization", 'MediaBrowser Client="Mendarr", Token="k3y"'), ("emby", "X-Emby-Token", "k3y")):
             movie = make(self.file(kind, "A (2001)", "a.mkv"), ["jpn", "eng"])
             make(self.file(kind, "Friends", "Season 01", "Friends S01E01.mkv"), ["eng"])
             app = FakeApp(self, header, value, {
@@ -901,7 +901,7 @@ class BrokenFiles(Case):
         make(p, ["jpn", "eng"])  # healthy again, though the library still says error
         self.assertIn("can be read", c.post(f"/api/files/{fid}/redownload", json={}).json["error"])
         self.assertEqual([x for x in app.seen if not x[0].startswith("GET")], [])
-        self.assertEqual(web.app.test_client().post(f"/api/files/{fid}/redownload", headers={"X-Requested-With": "audiofix"}).status_code, 401)
+        self.assertEqual(web.app.test_client().post(f"/api/files/{fid}/redownload", headers={"X-Requested-With": "mendarr"}).status_code, 401)
 
 
 class Library(Case):
@@ -929,11 +929,54 @@ class Library(Case):
         tid, fid = db.value("SELECT id FROM titles"), db.value("SELECT id FROM media WHERE path=?", a)
         ids = [t["id"] for t in media.probe(a)["tracks"] if t["type"] == "audio"]
         self.assertEqual(c.post(f"/api/files/{fid}/plan", json=dict(languages={str(ids[1]): "eng"})).json["order"], ids[::-1])
-        self.assertEqual(c.post(f"/api/titles/{tid}/language", json=dict(language="klingon")).status_code, 400)
-        self.assertEqual(c.post(f"/api/titles/{tid}/language", json=dict(language="eng")).json, {"queued": 2})
+        everything = [m["id"] for m in db.rows("SELECT id FROM media")]
+        tag = lambda *given: c.post("/api/files/bulk", json=dict(ids=everything, action="language", languages=given))
+        for bad in (("klingon",), (), ("",), (5,)):
+            self.assertEqual(tag(*bad).status_code, 400)
+        self.assertEqual(tag("eng").json, {"count": 2})
         self.drain()
         self.assertEqual([langs(p) for p in (a, b, two)], ["eng/fre", "eng", "und/und"])
+        self.assertEqual(tag("jpn", "eng").json, {"count": 1})
+        self.drain()
+        self.assertEqual(langs(two), "eng/jpn")
         self.assertEqual([self.status(p) for p in (a, b)], ["ok", "single_audio"])
+
+    def test_sorting_letters_and_neighbours(self):
+        for n, size in (("Beta (2001)", 1), ("alpha (2003)", 3), ("7 Up (2002)", 2)):
+            make(self.file("movies", n, "x.mkv"), ["eng"], seconds=size)
+        self.scan()
+        c = self.client()
+        names = lambda q: [t["name"] for t in c.get("/api/titles?" + q).json["items"]]
+        for q, expected in (("", "7 Up,alpha,Beta"), ("dir=desc", "Beta,alpha,7 Up"), ("sort=year", "Beta,7 Up,alpha"), ("sort=size&dir=desc", "alpha,7 Up,Beta"), ("sort=x;drop", "7 Up,alpha,Beta")):
+            self.assertEqual(names(q), expected.split(","), q)
+        r = c.get("/api/titles").json
+        self.assertEqual(r["letters"], {"#": 0, "A": 1, "B": 2})
+        self.assertEqual(r["size"], db.value("SELECT SUM(size) FROM media"))
+        ids = [t["id"] for t in r["items"]]
+        mid = c.get(f"/api/titles/{ids[1]}").json
+        self.assertEqual((mid["previous"], mid["next"]), (ids[0], ids[2]))
+        self.assertIsNone(c.get(f"/api/titles/{ids[0]}").json["previous"])
+
+    def test_wanted_and_bulk_actions(self):
+        a, b = (make(self.file("movies", n, "x.mkv"), ["jpn", "eng"]) for n in "AB")
+        self.scan()
+        c = self.client()
+        r = c.get("/api/files?filter=needs_fix&size=1").json
+        self.assertEqual((r["total"], len(r["items"]), len(r["ids"]), r["items"][0]["title"], r["items"][0]["ranking"]), (2, 1, 2, "A", ["eng"]))
+        self.assertEqual(c.get("/api/files?filter=nope").status_code, 400)
+        bulk = lambda **kw: c.post("/api/files/bulk", json=kw)
+        for bad in (dict(ids=[], action="fix"), dict(ids=["1"], action="fix"), dict(ids=r["ids"], action="delete"), dict(action="fix")):
+            self.assertEqual(bulk(**bad).status_code, 400)
+        self.assertEqual(bulk(ids=[*r["ids"], 999], action="unmonitor").json, {"count": 2})
+        self.assertEqual(bulk(ids=r["ids"], action="monitor").json, {"count": 2})
+        self.assertEqual(bulk(ids=[*r["ids"], 999], action="fix").json, {"count": 2})
+        jobs = [j["id"] for j in c.get("/api/queue").json["items"]]
+        self.assertEqual(c.post("/api/queue/remove", json=dict(ids=jobs[1:])).json, {"count": 1})
+        self.drain()
+        self.assertEqual([langs(p) for p in (a, b)], ["eng/jpn", "jpn/eng"])
+        tid = db.value("SELECT title_id FROM media WHERE path=?", a)
+        self.assertEqual([c.get(f"/api/history?title={t}").json["total"] for t in (tid, tid + 1)], [1, 0])
+        self.assertEqual([c.get(f"/api/history?filter={f}").json["total"] for f in ("done", "failed")], [1, 0])
 
     def test_monitoring(self):
         ep = lambda s, e, extra="": make(self.file("tv", "Friends", f"Season 0{s}", f"Friends S0{s}E0{e}{extra}.mkv"), ["jpn", "eng"])
@@ -1027,6 +1070,40 @@ class SecretsStayHome(Case):
         self.assertEqual(c.get("/api/status").status_code, 200)
         db.run("UPDATE sessions SET created=created-?", auth.OLDEST)
         self.assertEqual(c.get("/api/status").status_code, 401)
+
+
+class Hosts(Case):
+    def test_allowed_hosts(self):
+        c = self.client()
+        c.set_cookie(auth.COOKIE, c.get_cookie(auth.COOKIE).value, domain="nas")
+        get = lambda host: c.get("/api/ping", headers={"Host": host}).status_code
+        self.assertEqual(get("evil.example"), 200)
+        save = lambda hosts, host="nas:8787": c.put("/api/settings", json=dict(changes=dict(allowed_hosts=hosts)), headers={"Host": host})
+        self.assertIn("lock yourself out", save(["other"]).json["fields"]["allowed_hosts"])
+        self.assertIn("allowed_hosts", save(["http://nas"], "localhost").json["fields"])
+        self.assertEqual(save(["NAS", "*.home.example"]).status_code, 200)
+        self.assertEqual([get(x) for x in ("nas:8787", "nas", "audio.home.example", "localhost:8787", "127.0.0.1", "[::1]:8787")], [200] * 6)
+        self.assertEqual([get(x) for x in ("evil.example", "nas.evil.example", "home.example", "[bad")], [400] * 4)
+
+
+class Reasons(unittest.TestCase):
+    def test_connection_problems_in_plain_words(self):
+        import socket, urllib.error
+        for e, expected in ((ConnectionRefusedError(111, "Connection refused"), "nothing answers at that address and port"), (TimeoutError(), "it took too long to answer"),
+                            (socket.gaierror(-2, "Name or service not known"), "that name can't be found"), (OSError(113, "No route to host"), "No route to host")):
+            self.assertEqual((connections.explain(e), connections.explain(urllib.error.URLError(e))), (expected, expected))
+        self.assertEqual(connections.explain(ValueError("http://x/secret")), "ValueError")
+
+
+class Updates(Case):
+    def test_update_check(self):
+        c = self.client()
+        r = c.get("/api/updates").json
+        self.assertEqual((r["changes"][0]["version"], r["newer"]), (config.VERSION, None))
+        for answer, expected in ((b'[{"version": "99.0.0"}]', "99.0.0"), (b'[{"version": "1.0.0"}]', None), (b"<html>", None)):
+            with mock.patch.object(connections, "http", return_value=answer):
+                self.assertEqual(c.post("/api/updates/check").json["newer"], expected)
+        self.assertEqual(c.get("/api/system").json["about"]["Version"], config.VERSION)
 
 
 class PlexAddress(Case):
