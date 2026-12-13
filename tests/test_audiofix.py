@@ -236,6 +236,14 @@ class Scanning(Case):
         self.engine.run_scan()
         self.assertEqual(self.status(b), "single_audio")
 
+    def test_folder_no_longer_watched(self):
+        movie, photo = make(self.file("movies", "A", "a.mkv"), ["eng"]), make(self.file("photos", "00", "b.mp4"), ["jpn", "eng"])
+        self.scan(dry_run=False)
+        self.scan(media_dirs=[self.file("movies")])
+        self.assertEqual((self.status(movie), self.status(photo)), ("single_audio", None))
+        self.assertEqual(db.value("SELECT COUNT(*) FROM jobs WHERE state='queued'"), 0)
+        self.assertTrue(os.path.exists(photo))
+
     def test_cancel_running_job(self):
         p = make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
         self.scan(dry_run=False)

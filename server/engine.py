@@ -244,13 +244,15 @@ class Engine:
             pass
 
     def _forget_missing(self, present):
-        gone = [r for r in db.rows("SELECT id, path FROM media") if r["path"] not in present and not os.path.exists(r["path"])]
+        roots = config.get("media_dirs")  # files in folders that are no longer watched go too
+        gone = [r for r in db.rows("SELECT id, path FROM media") if r["path"] not in present
+                and (not config.inside(r["path"], roots) or not os.path.exists(r["path"]))]
         with db.transaction():
             for r in gone:
                 db.run("DELETE FROM jobs WHERE media_id=? AND state='queued'", r["id"])
                 db.run("DELETE FROM media WHERE id=?", r["id"])
         if gone:
-            log.info("forgot %d files that no longer exist", len(gone))
+            log.info("forgot %d files that were deleted or are outside the media folders", len(gone))
 
     # ---- fixing ----
 
