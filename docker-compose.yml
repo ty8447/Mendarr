@@ -6,17 +6,21 @@ services:
     container_name: plex-audiofix
     restart: unless-stopped
     ports:
-      - 8787:8787                             # Sonarr/Radarr webhook
+      - 8787:8787                             # web UI and Sonarr/Radarr webhook
     environment:
       - TZ=America/New_York
+      - PUID=99                               # user and group that own your media (Unraid: 99 and 100)
+      - PGID=100
+      # Everything below except TRUSTED_PROXIES can also be changed in the web UI, which then takes priority.
       - MEDIA_DIRS=/data/media
       - PREFERRED_LANGUAGES=eng
-      - DRY_RUN=true                          # flip to false once the log looks right
+      - DRY_RUN=true                          # turn off here or in the web UI once the library looks right
       - PLEX_URL=                             # e.g. http://192.168.1.10:32400
       - PLEX_TOKEN=
       - PLEX_PATH_MAP=                        # only if Plex sees media at another path, e.g. /data/media:/media
       - ARR_PATH_MAP=                         # only if Sonarr/Radarr use other paths, e.g. /tv:/data/media/tv
       - NOTIFY_URL=                           # Discord webhook or ntfy URL
+      - TRUSTED_PROXIES=                      # address of your reverse proxy, if you use one, e.g. 172.18.0.0/16
     volumes:
       - /mnt/user/appdata/plex-audiofix:/config
       - /mnt/user/data:/data                  # same mapping as Sonarr/Radarr
