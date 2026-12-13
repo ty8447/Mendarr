@@ -2,9 +2,11 @@
 import collections, glob, http.client, json, logging, os, queue, re, shutil, stat, threading, time, urllib.parse
 
 from . import backup, config, connections, db, media, services
+from .issues import Repairs
 
-log = logging.getLogger("audiofix")
+log = logging.getLogger("mendarr")
 MAX_TRIES = 3
+CHANGELOG = "https://raw.githubusercontent.com/ty8447/mendarr/main/server/changelog.json"
 PRIORITY = {"scan": 0, "webhook": 1, "manual": 2}
 
 
@@ -57,6 +59,12 @@ def health():
         add("warning", f"Plex: {engine.plex_error}", "Test the connection in Settings > Connect.")
     for name, problem in engine.service_errors.copy().items():
         add("warning", f"{name}: {problem}", "Test the connection in Settings > Connect.")
+    for problem in list(engine.repairs.errors.values()):
+        add("warning", f"Reported issues can't be read. {problem}", "Test the connection in Settings > Connect.")
+    for level, message, fix in list(engine.repairs.notes.values()):
+        add(level, message, fix)
+    if engine.newer:
+        add("info", f"Version {engine.newer} is available", "In Unraid, choose force update for this container. The normal update check can miss new versions.")
     if not config.get("webhook_require_key"):
         add("warning", "The Sonarr/Radarr webhook accepts requests without a key",
             "Copy the address from Settings > Connect into Sonarr and Radarr, then turn on Require API Key.")
@@ -77,12 +85,14 @@ class Engine:
         self.plex_error = None
         self.art_index, self.art_due, self.art_now = {}, 0, threading.Event()
         self.fixed_names, self.failed_names = [], []  # since the queue was last empty, for notifications
+        self.started, self.newer, self.update_due = time.time(), None, 0
         self.ran = {}                # task name: (started, seconds it took)
         self.reported = None         # health problems already notified about
         self.checks, self.to_check = {}, queue.Queue(maxsize=5000)  # media id: what a check of a broken file found
         self.changed = set()         # fixed files that the other apps haven't been told about
         self.service_data, self.service_errors, self.service_due = {}, {}, 0
         self.eval_lock = threading.RLock()
+        self.repairs = Repairs(self)
 
     # ---- looking at files ----
 
@@ -263,13 +273,14 @@ class Engine:
         tracks = [{**t, "lang": languages.get(t["id"], t["lang"])} for t in json.loads(m["tracks"] or "[]")]
         return [t["id"] for t in config.Rules().plan(tracks, m["path"], m["languages"], m["original"])[1] or media.audio_of(tracks)]
 
-    def tag_unknown(self, title_id, language):
-        """Queue every file of a title that has exactly one audio track without a language, to give it this one."""
+    def tag_unknown(self, media_ids, given):
+        """Queue files to write languages into their audio tracks without one: the first gets given[0], the second given[1]
+        and so on ("" leaves a track alone). Files with another number of such tracks are skipped."""
         n = 0
-        for m in db.rows("SELECT id, tracks FROM media WHERE title_id=? AND status!='error' AND tracks IS NOT NULL", title_id):
-            unknown = [t["id"] for t in media.audio_of(json.loads(m["tracks"])) if t["lang"] == "und"]
-            if len(unknown) == 1:
-                languages = {str(unknown[0]): language}
+        for m in (db.one("SELECT id, tracks FROM media WHERE id=? AND status!='error' AND tracks IS NOT NULL", i) for i in media_ids):
+            unknown = [t["id"] for t in media.audio_of(json.loads(m["tracks"])) if t["lang"] == "und"] if m else []
+            if len(unknown) == len(given) and any(given):
+                languages = {str(i): code for i, code in zip(unknown, given) if code}
                 try:
                     self.request_fix(m["id"], self.order_with(m["id"], languages), languages)
                     n += 1
@@ -706,7 +717,20 @@ class Engine:
         self.ran["backup"] = (started, time.time() - started)
         return name
 
+    def look_for_update(self):
+        self.update_due = time.time() + 86400
+        try:
+            latest = json.loads(connections.http(CHANGELOG, timeout=15))[0]["version"]
+            number = lambda v: tuple(int(x) for x in v.split("."))
+            self.newer = latest if number(latest) > number(config.VERSION) else None
+        except Exception as e:
+            log.debug("could not look for updates: %s", connections.explain(e))
+
     def _housekeeping(self):
+        if not config.get("check_updates"):
+            self.newer, self.update_due = None, 0
+        elif time.time() >= self.update_due:
+            self.look_for_update()
         due = backup.due()
         if due is not None and time.time() >= due:
             self.back_up("scheduled")
@@ -733,7 +757,7 @@ class Engine:
         self.recover()
         self.enforce_folders()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker, self._checker, self._posters, self._housekeeping):
+        for body in (self._scanner, self._intake, self._worker, self._checker, self._posters, self._housekeeping, self.repairs.loop):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 

@@ -4,11 +4,12 @@
 const SETTINGS_PAGES = [
   ["mediamanagement", "Media Management", "File handling, scanning and root folders", mediaManagementPage],
   ["profiles", "Profiles", "Language ranking and track choice", profilesPage],
+  ["issues", "Issues", "How reported issues are repaired", issuesPage],
   ["connect", "Connect", "Media servers, Sonarr, Radarr, Seerr and notifications", connectPage],
   ["general", "General", "Sign-in, API key, logging and backups", generalPage],
   ["ui", "UI", "Dates, theme and color-impaired mode", uiPage],
 ];
-const SYSTEM_PAGES = [["status", "Status", systemStatus], ["tasks", "Tasks", tasksPage], ["backup", "Backup", backupPage], ["logs", "Logs", logsPage]];
+const SYSTEM_PAGES = [["status", "Status", systemStatus], ["tasks", "Tasks", tasksPage], ["backup", "Backup", backupPage], ["updates", "Updates", updatesPage], ["events", "Events", eventsPage]];
 
 const fieldset = (title, ...kids) => h("section", { class: "fieldset" }, h("h2", {}, title), kids);
 const advancedOn = () => localStorage.advanced === "true";
@@ -66,8 +67,8 @@ async function settingsView(page) {
     return { title: "Settings", nodes: [h("div", { class: "index" }, SETTINGS_PAGES.map(([id, label, text]) => h("div", {}, h("a", { href: `#/settings/${id}` }, label), h("p", { class: "dim" }, text))))] };
   }
   const data = await api("settings"), form = settingsForm(data.settings);
-  const { nodes, save = true } = await found[3](data.settings, form, data);
-  return { title: `${found[1]} Settings`, dirty: form.dirty, tools: [nodes.some((n) => n.querySelector(".advanced")) && advancedButton(), save && form.saveButton], nodes };
+  const { nodes, save = true, tools = [] } = await found[3](data.settings, form, data);
+  return { title: `${found[1]} Settings`, dirty: form.dirty, tools: [nodes.some((n) => n.querySelector(".advanced")) && advancedButton(), save && form.saveButton, ...tools], nodes };
 }
 
 // ---- media management ----
@@ -149,16 +150,35 @@ async function profilesPage(s, form, data) {
 
 async function connectPage(s, _, data) {
   const c = await api("connections");
-  const card = (name, labels, onclick) => h("button", { class: "card-button", onclick }, h("span", { class: "card-name" }, name), h("span", { class: "labels" }, labels.map(([t, on, bad]) => h("span", { class: "label" + (on ? " good" : bad ? " bad" : "") }, t))));
+  const tests = []; // [name, mark on the card, request with the saved values]
+  const card = (name, labels, onclick, test) => {
+    const mark = h("span", { class: "test-result" });
+    if (test) tests.push([name, mark, test]);
+    return h("button", { class: "card-button", onclick }, h("span", { class: "card-top" }, h("span", { class: "card-name" }, name), test && mark), h("span", { class: "labels" }, labels.map(([t, on, bad]) => h("span", { class: "label" + (on ? " good" : bad ? " bad" : "") }, t))));
+  };
+  const testAll = async () => {
+    if (!tests.length) return toast("Connect an app first.", "info");
+    const results = await Promise.all(tests.map(async ([name, mark, send]) => {
+      mark.replaceChildren(h("span", { class: "spinner" }));
+      let failed = "";
+      try { mark.title = (await send()).message; } catch (e) { mark.title = failed = e.message; }
+      mark.replaceChildren(statusMark(failed ? "bad" : "ok"), h("span", { class: "sr" }, failed ? `Test failed. ${failed}` : "Test passed"));
+      return failed && [name, failed];
+    }));
+    const failures = results.filter(Boolean);
+    failures.slice(0, 3).forEach(([name, text]) => toast(text, "bad", `${name}: Test Failed`));
+    const passed = tests.length - failures.length;
+    if (passed || failures.length > 3) toast(`${passed} of ${plural(tests.length, "connection")} passed.`, failures.length ? "info" : "ok", failures.length ? "Testing Finished" : "All Tests Passed");
+  };
   const plexOn = s.plex_url.value && s.plex_token.set;
-  const apps = await api("services"), types = Object.entries(apps.types);
-  const mine = (group) => apps.items.filter((x) => apps.types[x.type].group === group).map((x) => card(x.name, x.error ? [["Not Working", false, true]] : apps.types[x.type].does.map((d) => [d, true]), () => serviceDialog(apps, x.type, x)));
+  const apps = { ...await api("services"), key: data.api_key }, types = Object.entries(apps.types);
+  const mine = (group) => apps.items.filter((x) => apps.types[x.type].group === group).map((x) => card(x.name, x.error ? [["Not Working", false, true]] : apps.types[x.type].does.map((d) => [d, true]), () => serviceDialog(apps, x.type, x), () => api(`services/${x.id}/test`, "POST", { ...x, api_key: "" })));
   const add = (group, label) => h("button", { class: "card-button add", "aria-label": `Add ${label}`, title: `Add ${label}`, onclick: () => pickService(apps, types.filter(([, t]) => t.group === group)) }, icon("plus"));
-  return { save: false, nodes: [
-    fieldset("Media Servers", h("div", { class: "cards" }, card("Plex Media Server", plexOn ? [["Posters", true], ["Library Refresh", true]] : [["Not Connected"]], () => plexDialog(s)), mine("media"), add("media", "Jellyfin or Emby"))),
+  return { save: false, tools: [tool("check", "Test All", testAll, { title: "Test every connection. Notification services get a test message." })], nodes: [
+    fieldset("Media Servers", h("div", { class: "cards" }, card("Plex Media Server", plexOn ? [["Posters", true], ["Library Refresh", true]] : [["Not Connected"]], () => plexDialog(s), plexOn && (() => api("settings/test/plex", "POST", { url: s.plex_url.value, token: "" }))), mine("media"), add("media", "Jellyfin or Emby"))),
     fieldset("Sonarr and Radarr", h("div", { class: "cards" }, card("Webhook", [["On Import", true], ["On Upgrade", true], s.webhook_require_key.value ? ["Key Required", true] : ["Key Optional"]], () => webhookDialog(s, data.api_key)), mine("arr"), add("arr", "Sonarr or Radarr"))),
     fieldset("Requests", h("div", { class: "cards" }, mine("requests"), add("requests", "Seerr"))),
-    fieldset("Notifications", h("div", { class: "cards" }, c.items.map((x) => card(x.name, x.events.length ? x.events.map((e) => [c.events[e], true]) : [["Disabled"]], () => connectionDialog(c, x.type, x))),
+    fieldset("Notifications", h("div", { class: "cards" }, c.items.map((x) => card(x.name, x.events.length ? x.events.map((e) => [c.events[e], true]) : [["Disabled"]], () => connectionDialog(c, x.type, x), () => api(`connections/${x.id}/test`, "POST", x))),
       h("button", { class: "card-button add", "aria-label": "Add notification", onclick: () => pickType(c) }, icon("plus"))))] };
 }
 
@@ -171,7 +191,7 @@ function pickService(apps, choices) {
 const ABOUT = {
   media: "Gives titles their posters, and is told when a file was fixed so it reads it again.",
   arr: "Tells the original language of each title, reads fixed files again, and can download a new copy of a broken file.",
-  requests: "Titles that someone requested are fixed before the rest, and their page shows who asked for them.",
+  requests: "Issues people report show up under Issues and can be repaired. Titles that someone requested are fixed before the rest.",
 };
 
 function serviceDialog(apps, type, item) {
@@ -182,9 +202,11 @@ function serviceDialog(apps, type, item) {
   const map = h("textarea", { rows: 2, spellcheck: "false", placeholder: "/data/media:/media", value: (item?.path_map || []).join("\n") });
   const value = () => ({ type, name: name.value, url: url.value, api_key: key.value, path_map: toLines(map) });
   const d = modal(`${item ? "Edit" : "Add"} ${t.label}`, [h("p", { class: "dim" }, ABOUT[t.group]), item?.error && h("p", { class: "error-text" }, item.error), plainField("Name", name), plainField("Address", url), plainField("API Key", key, t.hint),
+    t.group === "requests" && h("div", { class: "field" }, h("span", { class: "flabel" }, "Webhook URL"), h("div", { class: "stack" }, copyBox(`${location.origin}${location.pathname}api/webhook/seerr?apikey=${apps.key}`, { secret: true }),
+      h("span", { class: "help" }, "Optional, so new issues show up at once. In Seerr, open Settings > Notifications > Webhook, paste this address, and turn on Issue Reported and Issue Reopened."))),
     t.group !== "requests" && plainField("Path Map", map, `Only needed if ${t.label} sees your media at a different path. Container path first, one per line.`)], [
     item && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Remove Service", `Remove ${item.name}? Nothing changes in ${t.label} itself.`, "Remove", true)) { await api(path, "DELETE"); d.close(); render(); } }) }, "Remove"),
-    h("button", { class: "btn", onclick: act(async () => toast((await api(`${path}/test`, "POST", value())).message)) }, "Test"),
+    testButton(() => name.value, () => api(`${path}/test`, "POST", value())),
     h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
     h("button", { class: "btn primary", onclick: act(async () => { await api(path, item ? "PUT" : "POST", value()); toast("Saved"); d.close(); render(); }) }, "Save")]);
 }
@@ -194,9 +216,53 @@ function pickType(c) {
     [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
 }
 
+// A Test button with its result in a circle on the left. Editing the window clears the result, as it no longer applies.
+function testButton(name, send) {
+  const result = h("span", { class: "test-result", role: "status" });
+  let run = 0, watching = false;
+  const show = (kind, text) => {
+    result.title = text || "";
+    result.replaceChildren(...(kind ? [kind === "busy" ? h("span", { class: "spinner" }) : statusMark(kind), h("span", { class: "sr" }, text)] : []));
+  };
+  const button = h("button", { class: "btn", onclick: async () => {
+    if (!watching) button.closest("dialog").addEventListener("input", () => { run += 1; show(); });
+    watching = true;
+    const mine = ++run, title = name().trim() || "Connection";
+    button.disabled = true;
+    show("busy", "Testing");
+    let kind = "ok", text;
+    try { text = (await send()).message; } catch (e) { kind = "bad"; text = e.message; }
+    button.disabled = false;
+    if (mine === run) show(kind, `${kind === "ok" ? "Test passed" : "Test failed"}. ${text}`);
+    toast(text, kind, `${title}: Test ${kind === "ok" ? "Passed" : "Failed"}`);
+  } }, "Test");
+  return h("span", { class: "test" }, result, button);
+}
+
+// Puts an eye next to a hidden field. What is saved for other apps is never sent back here, so there it shows what you type.
+function secretBox(input, ...extra) {
+  input.type = "password";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  const eye = h("button", { type: "button", class: "btn", onclick: () => set(input.type === "password") });
+  const set = (shown) => {
+    input.type = shown ? "text" : "password";
+    eye.title = shown ? "Hide" : "Show";
+    eye.setAttribute("aria-label", eye.title);
+    eye.setAttribute("aria-pressed", String(shown));
+    eye.replaceChildren(icon(shown ? "eye-off" : "eye"));
+  };
+  const update = () => { eye.disabled = !input.value; if (!input.value) set(false); };
+  input.addEventListener("input", update);
+  set(false);
+  update();
+  return h("div", { class: "joined" }, input, eye, extra);
+}
+
 const plainField = (label, control, help) => {
   control.id ||= "d-" + label.replace(/\W/g, "");
-  return h("div", { class: "field" }, h("label", { for: control.id }, label), h("div", { class: "stack" }, control.type === "checkbox" ? h("label", { class: "check" }, control, h("span", { class: "help" }, help)) : [control, help && h("span", { class: "help" }, help)]));
+  const secret = control.type === "password" && control.autocomplete === "off";
+  return h("div", { class: "field" }, h("label", { for: control.id }, label), h("div", { class: "stack" }, control.type === "checkbox" ? h("label", { class: "check" }, control, h("span", { class: "help" }, help)) : [secret ? secretBox(control) : control, help && h("span", { class: "help" }, help)]));
 };
 
 function connectionDialog(c, type, item) {
@@ -210,7 +276,7 @@ function connectionDialog(c, type, item) {
     h("div", { class: "field" }, h("span", { class: "flabel" }, "Notification Triggers"), h("div", { class: "stack" }, events.map(([, label, box]) => h("label", { class: "check" }, box, label)))),
     inputs.map(([, f, i]) => plainField(f.label, i, f.help))], [
     item && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Delete Connection", `Delete ${item.name}?`, "Delete", true)) { await api(path, "DELETE"); d.close(); render(); } }) }, "Delete"),
-    h("button", { class: "btn", onclick: act(async () => toast((await api(`${path}/test`, "POST", value())).message)) }, "Test"),
+    testButton(() => name.value, () => api(`${path}/test`, "POST", value())),
     h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
     h("button", { class: "btn primary", onclick: act(async () => { await api(path, item ? "PUT" : "POST", value()); toast("Saved"); d.close(); render(); }) }, "Save")]);
 }
@@ -236,25 +302,33 @@ function plexDialog(s) {
   const d = modal("Plex Media Server", [plainField("Address", address), plainField("Token", token, "Used for posters and to have Plex rescan fixed files. It is never shown again after saving."),
     plainField("Path Map", map, "Only needed if Plex sees your media at a different path. Container path first, one per line.")], [
     s.plex_token.set && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Disconnect Plex", "Posters and library refreshes stop until you enter a token again.", "Disconnect", true)) await saveFrom(d, { plex_token: "" }); }) }, "Disconnect"),
-    h("button", { class: "btn", onclick: act(async () => toast((await api("settings/test/plex", "POST", { url: address.value, token: token.value })).message)) }, "Test"),
+    testButton(() => "Plex", () => api("settings/test/plex", "POST", { url: address.value, token: token.value })),
     h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
     h("button", { class: "btn primary", onclick: act(() => saveFrom(d, { plex_url: address.value, plex_path_map: toLines(map), ...(token.value ? { plex_token: token.value } : {}) })) }, "Save")]);
 }
 
 function webhookDialog(s, key) {
-  const address = copyBox(`${location.origin}${location.pathname}api/webhook?apikey=${key}`);
+  const address = copyBox(`${location.origin}${location.pathname}api/webhook?apikey=${key}`, { secret: true });
   const required = h("input", { type: "checkbox", checked: s.webhook_require_key.value });
   const map = h("textarea", { rows: 2, spellcheck: "false", placeholder: "/tv:/data/media/tv", value: s.arr_path_map.value.join("\n") });
   const d = modal("Sonarr and Radarr Webhook", [h("p", {}, "In Sonarr or Radarr, open Settings > Connect and add a Webhook with On File Import and On File Upgrade turned on. Set the method to POST and paste this address."),
-    h("div", { class: "field" }, h("span", { class: "flabel" }, "Webhook URL"), h("div", { class: "stack" }, address, h("span", { class: "help" }, "Contains your API key."))),
+    h("div", { class: "field" }, h("span", { class: "flabel" }, "Webhook URL"), h("div", { class: "stack" }, address, h("span", { class: "help" }, "Contains your API key, so it is hidden until you press the eye."))),
     plainField("Require API Key", required, "Turn off only while older connections without a key still need to work."),
     plainField("Path Map", map, "Only needed if Sonarr or Radarr see your media at a different path. One per line.")],
   [h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), h("button", { class: "btn primary", onclick: act(() => saveFrom(d, { webhook_require_key: required.checked, arr_path_map: toLines(map) })) }, "Save")]);
 }
 
-function copyBox(text, extra) {
-  const input = h("input", { readonly: "", value: text, "aria-label": "Copy this", onfocus: (e) => e.target.select() });
-  return h("div", { class: "joined" }, input, h("button", { class: "btn", title: "Copy", "aria-label": "Copy", onclick: () => { input.select(); document.execCommand("copy"); toast("Copied"); } }, icon("copy")), extra); // navigator.clipboard needs https
+function copyBox(text, { secret, extra } = {}) {
+  const input = h("input", { readonly: "", value: text, "aria-label": secret ? "API key, hidden" : "Copy this", onfocus: (e) => e.target.select() });
+  const copy = h("button", { type: "button", class: "btn", title: "Copy", "aria-label": "Copy", onclick: () => {
+    const type = input.type;
+    input.type = "text"; // browsers refuse to copy from a hidden field
+    input.select();
+    const copied = document.execCommand("copy"); // navigator.clipboard needs https
+    input.type = type;
+    toast(copied ? "Copied" : "Your browser didn't allow copying. Show the text and copy it yourself.", copied ? "ok" : "bad");
+  } }, icon("copy"));
+  return secret ? secretBox(input, copy, extra) : h("div", { class: "joined" }, input, copy, extra);
 }
 
 // ---- general ----
@@ -265,9 +339,12 @@ async function generalPage(s, form, data) {
   return { nodes: [
     fieldset("Security",
       row("Username", h("div", { class: "row" }, user, h("button", { class: "btn", onclick: accountDialog }, "Change Username or Password"))),
-      row("API Key", copyBox(data.api_key, h("button", { class: "btn danger", title: "Reset API key", "aria-label": "Reset API key", onclick: act(async () => { if (await confirmDialog("Reset API Key", "Sonarr, Radarr and anything else using the old key stop working until you give them the new one.", "Reset", true)) { await api("apikey", "POST", {}); render(); } }) }, icon("scan"))), h("span", { class: "help" }, "Opens the webhook and GET /api/summary, nothing else.")),
+      row("API Key", copyBox(data.api_key, { secret: true, extra: h("button", { class: "btn danger", title: "Reset API key", "aria-label": "Reset API key", onclick: act(async () => { if (await confirmDialog("Reset API Key", "Sonarr, Radarr and anything else using the old key stop working until you give them the new one.", "Reset", true)) { await api("apikey", "POST", {}); render(); } }) }, icon("scan")) }), h("span", { class: "help" }, "Opens the webhook and GET /api/summary, nothing else.")),
       row("Signed-in Devices", sessions.map((x) => h("div", {}, browser(x.agent), x.current ? " (this one)" : "", h("div", { class: "help" }, `${x.ip}, active ${ago(x.seen)}`))),
         sessions.length > 1 && h("button", { class: "btn", onclick: act(async () => { await api("sessions/others", "DELETE"); toast("Other devices signed out"); render(); }) }, "Sign Out Other Devices"))),
+    fieldset("Host", form.field("allowed_hosts", "Allowed Hosts", h("input", { value: s.allowed_hosts.value.join(", "), placeholder: "192.168.1.10, nas.local", spellcheck: "false", oninput: (e) => form.set("allowed_hosts", e.target.value.split(",").map((x) => x.trim()).filter(Boolean)) }),
+      "Only answer when opened under one of these names or addresses, separated by commas. Include the ones Sonarr and Radarr use for the webhook. Empty allows any.")),
+    fieldset("Updates", form.toggle("check_updates", "Check for Updates", "Ask GitHub once a day whether there is a newer version. Nothing is installed by itself.")),
     fieldset("Logging", form.choice("log_level", "Log Level", [["debug", "Debug"], ["info", "Info"], ["warning", "Warning"]], "Debug should only be used while looking into a problem.")),
     fieldset("Backups",
       form.number("backup_interval_days", "Interval", "Days between automatic backups. 0 turns them off."),
@@ -314,8 +391,8 @@ async function systemStatus() {
     fieldset("Disk Space", h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Location", "Free Space", "Total Space", ""].map((x) => h("th", {}, x)))),
       h("tbody", {}, s.disks.map((d) => h("tr", {}, h("td", { class: "name" }, d.path), h("td", { class: "num nowrap" }, bytes(d.free)), h("td", { class: "num nowrap" }, bytes(d.total)), h("td", { class: "barcell" }, bar(1 - d.free / d.total, true)))))))),
     fieldset("Library", h("div", { class: "stats num" }, [[c.titles, "titles"], [c.total, "files"], [c.fixed, "fixed"], [c.needs_fix, "need fixing"], [c.error, "errors"]].map(([n, l]) => h("span", {}, h("b", {}, n.toLocaleString()), l)))),
-    fieldset("About", h("div", { class: "field" }, h("span", { class: "flabel" }, "Version"), h("div", { class: "stack" }, h("span", { class: "value" }, s.version))),
-      h("div", { class: "field" }, h("span", { class: "flabel" }, "Source"), h("div", { class: "stack" }, h("a", { class: "link value", href: "https://github.com/ty8447/plex-audiofix", target: "_blank", rel: "noreferrer" }, "github.com/ty8447/plex-audiofix"))))] };
+    fieldset("About", h("dl", { class: "about num" }, Object.entries(s.about).filter(([, v]) => v !== "").map(([k, v]) => [h("dt", {}, k), h("dd", {}, k === "Uptime" ? duration(v) : k === "Database Size" ? bytes(v) : v)]))),
+    fieldset("More Info", h("dl", { class: "about" }, [["Source", "github.com/ty8447/mendarr"], ["Report a Problem", "github.com/ty8447/mendarr/issues"]].map(([k, v]) => [h("dt", {}, k), h("dd", {}, h("a", { class: "link", href: `https://${v}`, target: "_blank", rel: "noreferrer" }, v))])))] };
 }
 
 async function tasksPage() {
@@ -323,7 +400,7 @@ async function tasksPage() {
   return { live: true, nodes: [fieldset("Scheduled", h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Name", "Interval", "Last Execution", "Last Duration", "Next Execution", ""].map((x) => h("th", {}, x)))),
     h("tbody", {}, (await api("tasks")).map((t) => h("tr", {}, h("td", {}, t.name), h("td", {}, t.id !== "posters" && !t.interval ? "Off" : every(t.interval)), h("td", { class: "nowrap", title: when(t.last) }, ago(t.last)), h("td", { class: "num nowrap" }, t.took == null ? "" : duration(t.took)),
       h("td", { class: "nowrap" }, t.running ? "Running now" : t.next ? (t.next * 1000 < Date.now() ? "now" : when(t.next)) : ""),
-      h("td", { class: "right" }, h("button", { class: "btn plain", disabled: t.running, title: "Run now", "aria-label": `Run ${t.name} now`, onclick: act(async () => { await api(`tasks/${t.id}`, "POST", {}); toast(`${t.name} started`); await poll(); setTimeout(() => render(true), 1500); }) }, icon("scan")))))))))] };
+      h("td", { class: "right" }, h("button", { class: "btn plain", disabled: t.running, title: "Run now", "aria-label": `Run ${t.name} now`, onclick: act(async () => { await api(`tasks/${t.id}`, "POST", {}); toast(`${t.name} started`, "info"); await poll(); setTimeout(() => render(true), 1500); }) }, icon("scan")))))))))] };
 }
 
 async function backupPage() {
@@ -335,11 +412,25 @@ async function backupPage() {
     h("p", { class: "dim" }, "A backup holds your settings, account, per-title choices and history, including your Plex token, so keep downloads somewhere safe. To restore one: stop the container, delete state.db, state.db-wal and state.db-shm from the config folder, unzip the backup there, and start the container again.")] };
 }
 
-async function logsPage() {
-  const lines = await api("logs");
-  return { tools: [tool("scan", "Refresh", () => render())], nodes: [
-    h("p", { class: "dim" }, "Newest first, since the container last started. The container log goes back further."),
-    h("div", { class: "scroll log" }, lines.map((l) => h("div", { class: l.level }, h("span", { class: "dim" }, when(l.time)), h("span", {}, l.level), h("span", {}, l.message))))] };
+async function updatesPage() {
+  const r = await api("updates");
+  return { tools: [tool("scan", "Check Now", async () => { const x = await api("updates/check", "POST", {}); toast(x.newer ? `Version ${x.newer} is available.` : "No newer version was found.", x.newer ? "info" : "ok"); render(true); })], nodes: [
+    r.newer ? h("div", { class: "notice" }, h("span", { class: "grow" }, `Version ${r.newer} is available. In Unraid, choose force update for this container; its normal update check can miss new versions.`)) : h("p", { class: "dim" }, r.checking ? "Checks GitHub once a day for a newer version. Nothing is installed by itself." : "Looking for updates is turned off under Settings > General."),
+    r.changes.map((c) => h("section", { class: "fieldset" }, h("h2", {}, c.version, " ", h("span", { class: "dim" }, c.date), c.version === r.version && h("span", { class: "label good installed" }, "Currently Installed")), h("div", { class: "stack" }, h("b", {}, "New"), h("ul", { class: "changes" }, c.new.map((x) => h("li", {}, x))))))] };
+}
+
+async function eventsPage() {
+  const lines = await api("logs"), kinds = [["", "All"], ["info", "Info"], ["warning", "Warning"], ["error", "Error"]];
+  const box = h("tbody", {}), filters = h("div", { class: "filters" });
+  const draw = (kind) => {
+    const shown = lines.filter((l) => !kind || l.level === kind);
+    filters.replaceChildren(...kinds.map(([k, label]) => h("button", { "aria-pressed": String(k === kind), onclick: () => draw(k) }, label, h("span", { class: "num" }, ` ${lines.filter((l) => !k || l.level === k).length}`))));
+    box.replaceChildren(...(shown.length ? shown.map((l) => h("tr", {}, h("td", { class: "markcell" }, l.level === "warning" ? h("span", { class: "status-mark warning", title: "Warning" }, icon("warn")) : statusMark(l.level === "error" ? "bad" : "info")), h("td", { class: "nowrap dim" }, when(l.time)), h("td", { class: "name" }, l.message))) : [h("tr", {}, h("td", { colspan: "3", class: "dim" }, "No events"))]));
+  };
+  draw("");
+  return { tools: [tool("scan", "Refresh", () => render()), tool("x", "Clear", async () => { await api("logs", "DELETE"); render(); })], nodes: [filters,
+    h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, ["", "Time", "Message"].map((x) => h("th", {}, x)))), box)),
+    h("p", { class: "dim" }, "Since the container last started. The container log goes back further.")] };
 }
 
 boot();

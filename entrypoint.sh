@@ -5,6 +5,6 @@ umask "${UMASK:-022}"
 if [ "$(id -u)" = 0 ] && [ "${PUID:=99}" != 0 ]; then
   owner="$PUID:${PGID:-100}"
   chown -Rh "$owner" /config  # -h: change links themselves, never what they point to
-  exec su-exec "$owner" python3 /app/audiofix.py "$@"
+  exec su-exec "$owner" python3 /app/mendarr.py "$@"
 fi
-exec python3 /app/audiofix.py "$@"
+exec python3 /app/mendarr.py "$@"
