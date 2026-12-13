@@ -2,11 +2,11 @@
 import hmac, json, logging, os, shutil, time, urllib.error, zlib
 from urllib.parse import quote
 
-from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, config, db, media
-from .engine import engine, log_buffer, plex, plex_ready, send_notification
+from . import auth, backup, config, connections, db, media
+from .engine import engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("audiofix")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -154,19 +154,23 @@ def logout():
     return r
 
 
-@app.post("/api/password")
-def change_password():
+@app.post("/api/account")
+def change_account():
+    """Change the username, the password or both. Always needs the current password."""
     data = body()
     if wait := auth.throttle.attempt(g.ip):
         abort(429, f"Too many attempts. Try again in {wait} seconds.")
     if not auth.verify(g.user["username"], text(data, "current")):
         abort(400, "Your current password is wrong.")
     auth.throttle.clear(g.ip)
-    if problem := auth.problem_with_password(text(data, "new")):
+    username, new = text(data, "username").strip() or g.user["username"], text(data, "new")
+    if problem := auth.problem_with(username, new or "x" * auth.MIN_PASSWORD):
         abort(400, problem)
-    auth.set_password(g.user["id"], data["new"], g.token)
-    log.info("password changed from %s", g.ip)
-    return jsonify(ok=True)
+    db.run("UPDATE users SET username=? WHERE id=?", username, g.user["id"])
+    if new:
+        auth.set_password(g.user["id"], new, g.token)
+    log.info("sign-in details changed from %s", g.ip)
+    return jsonify(user=username)
 
 
 @app.get("/api/sessions")
@@ -431,13 +435,6 @@ def history():
     return paged(db.value(f"SELECT COUNT(*) FROM jobs WHERE {where}"), size, page, items)
 
 
-@app.post("/api/scan")
-def scan():
-    if not engine.scan["running"]:
-        engine.scan_now.set()
-    return jsonify(ok=True)
-
-
 # ---- settings ----
 
 @app.get("/api/settings")
@@ -459,9 +456,12 @@ def save_settings():
     if errors := config.save(changes, reset):
         return jsonify(error="Some settings need another look.", fields=errors), 400
     log.info("settings changed: %s", ", ".join([*changes, *(f"{k} (back to container value)" for k in reset)]) or "nothing")
+    logging.getLogger("audiofix").setLevel(config.get("log_level").upper())
     n = engine.evaluate()
     if {"media_dirs", "min_file_age_minutes"} & {*changes, *reset}:
         engine.scan_now.set()
+    if "media_dirs" in {*changes, *reset}:
+        engine.folders_changed.set()
     if {"plex_url", "plex_token", "plex_path_map"} & {*changes, *reset}:
         engine.art_due = 0
         engine.art_now.set()
@@ -493,19 +493,79 @@ def test_plex():
     return jsonify(message=f"Connected. Libraries: {', '.join(names) or 'none'}.")
 
 
-@app.post("/api/settings/test/notify")
-def test_notify():
-    url = text(body(), "url").strip()
+def connection_or_404(cid):
+    return connections.get(cid) or abort(404, "That connection no longer exists.")
+
+
+@app.get("/api/connections")
+def list_connections():
+    types = {k: dict(label=label, fields={f: dict(label=l, secret=s, help=hint) for f, (l, s, hint) in fields.items()})
+             for k, (label, fields) in connections.TYPES.items()}
+    return jsonify(items=[connections.public(c) for c in db.rows("SELECT * FROM connections ORDER BY name COLLATE NOCASE")],
+                   types=types, events=connections.EVENTS)
+
+
+@app.post("/api/connections")
+@app.put("/api/connections/<int:cid>")
+def save_connection(cid=None):
+    if cid:
+        connection_or_404(cid)
     try:
-        url = config.validate("notify_url", url) or config.get("notify_url")
-        if not url:
-            raise ValueError("Enter an address first.")
-        send_notification("plex-audiofix: test notification", url)
+        connections.save(body(), cid)
     except ValueError as e:
         abort(400, str(e))
+    return jsonify(ok=True)
+
+
+@app.delete("/api/connections/<int:cid>")
+def delete_connection(cid):
+    connection_or_404(cid)
+    db.run("DELETE FROM connections WHERE id=?", cid)
+    return jsonify(ok=True)
+
+
+@app.post("/api/connections/test")
+@app.post("/api/connections/<int:cid>/test")
+def test_connection(cid=None):
+    try:
+        _, kind, _, cfg = connections.validate(body(), connection_or_404(cid) if cid else None)
+    except ValueError as e:
+        abort(400, str(e))
+    try:
+        connections.deliver(kind, cfg, "test", "plex-audiofix: this is a test message.")
     except Exception as e:
-        abort(400, f"Sending failed: {getattr(e, 'reason', None) or e}")
+        abort(400, f"Sending failed: {connections.explain(e)}.")
     return jsonify(message="Sent. Check that it arrived.")
+
+
+# ---- root folders ----
+
+@app.get("/api/rootfolders")
+def root_folders():
+    out = []
+    for d in config.get("media_dirs"):
+        try:
+            free = shutil.disk_usage(d).free
+        except OSError:
+            free = None
+        prefix = d.rstrip("/") + "/"
+        out.append(dict(path=d, free=free, writable=os.access(d, os.W_OK),
+                        files=db.value("SELECT COUNT(*) FROM media WHERE substr(path, 1, ?)=?", len(prefix), prefix)))
+    return jsonify(out)
+
+
+@app.get("/api/folders")
+def folders():
+    """Folder names only, for the folder picker."""
+    path = os.path.normpath(request.args.get("path") or "/")
+    if not os.path.isabs(path):
+        abort(400, "Enter a full path starting with /.")
+    try:
+        with os.scandir(path) as it:
+            names = sorted((e.name for e in it if e.is_dir() and not e.name.startswith(".")), key=str.lower)
+    except OSError as e:
+        abort(400, f"Can't open {path}: {e.strerror}.")
+    return jsonify(path=path, parent=os.path.dirname(path) if path != "/" else None, folders=names[:2000])
 
 
 @app.post("/api/apikey")
@@ -516,25 +576,33 @@ def rotate_key():
 
 # ---- system ----
 
-def health():
-    out = []
-    add = lambda level, message, fix: out.append(dict(level=level, message=message, fix=fix))
-    for tool in ("mkvmerge", "ffmpeg", "ffprobe"):
-        if not shutil.which(tool):
-            add("error", f"{tool} is not installed", "Use the published container image, which includes it.")
-    for d in config.get("media_dirs"):
-        if not os.path.isdir(d):
-            add("error", f"Media folder {d} doesn't exist in the container", "Check the volume mapping, or change Media folders in Settings.")
-        elif not os.access(d, os.W_OK):
-            add("error", f"Media folder {d} is read-only", "Map it read/write and check PUID and PGID.")
-    if engine.plex_error:
-        add("warning", f"Plex: {engine.plex_error}", "Test the connection in Settings.")
-    if not config.get("webhook_require_key"):
-        add("warning", "The Sonarr/Radarr webhook accepts requests without a key",
-            "Copy the address from Settings into Sonarr and Radarr, then turn on Require API key.")
-    if config.get("dry_run"):
-        add("info", "Dry run is on, so nothing is fixed automatically", "Turn it off in Settings when the library looks right.")
-    return out
+@app.get("/api/tasks")
+def tasks():
+    return jsonify(engine.tasks())
+
+
+@app.post("/api/tasks/<name>")
+def run_task(name):
+    if name not in {t["id"] for t in engine.tasks()}:
+        abort(404, "Unknown task.")
+    engine.run_task(name)
+    return jsonify(ok=True)
+
+
+@app.get("/api/backups")
+def backups():
+    return jsonify(backup.listing())
+
+
+@app.get("/api/backups/<name>")
+def download_backup(name):
+    return send_file(backup.path_of(name) or abort(404, "That backup no longer exists."), as_attachment=True, download_name=name, max_age=0)
+
+
+@app.delete("/api/backups/<name>")
+def delete_backup(name):
+    os.remove(backup.path_of(name) or abort(404, "That backup no longer exists."))
+    return jsonify(ok=True)
 
 
 @app.get("/api/system")
@@ -569,7 +637,7 @@ def find_paths(o):
 def webhook():
     if config.get("webhook_require_key") and not has_api_key():
         log.warning("webhook from %s rejected: missing or wrong API key", g.ip)
-        abort(401, "Missing or wrong API key. Copy the webhook address from plex-audiofix > Settings.")
+        abort(401, "Missing or wrong API key. Copy the webhook address from plex-audiofix > Settings > Connect.")
     data = request.get_json(force=True, silent=True)
     roots, mapping = config.get("media_dirs"), config.get("arr_path_map")
     paths = [os.path.normpath(p) for p in (config.remap(p, mapping) for p in find_paths(data)) if config.inside(p, roots)]
