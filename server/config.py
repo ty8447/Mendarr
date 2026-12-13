@@ -10,6 +10,11 @@ VERSION = "2.0.0"
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
 _bool = lambda s: s.strip().lower() in ("1", "true", "yes")
 
+def _web_address(s):
+    s = s.strip().rstrip("/")
+    return s if not s or "://" in s else "http://" + s  # people naturally write 192.168.1.10:32400
+
+
 # key: (container variable, default, parser for the variable)
 SETTINGS = {
     "media_dirs": ("MEDIA_DIRS", "/media", _csv),
@@ -18,7 +23,7 @@ SETTINGS = {
     "min_file_age_minutes": ("MIN_FILE_AGE_MINUTES", "30", int),
     "dry_run": ("DRY_RUN", "true", _bool),
     "skip_hardlinked": ("SKIP_HARDLINKED", "true", _bool),
-    "plex_url": ("PLEX_URL", "", lambda s: s.strip().rstrip("/")),
+    "plex_url": ("PLEX_URL", "", _web_address),
     "plex_token": ("PLEX_TOKEN", "", str.strip),
     "plex_path_map": ("PLEX_PATH_MAP", "", _csv),
     "arr_path_map": ("ARR_PATH_MAP", "", _csv),
@@ -95,11 +100,12 @@ def validate(key, val):
     if not isinstance(val, str) or len(val) > 2000:
         raise ValueError("Must be text.")
     val = val.strip()
+    if key == "plex_url":
+        val = _web_address(val)
     if key in ("plex_url", "notify_url") and val:
         u = urlsplit(val)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError("Enter a full address starting with http:// or https://.")
-        val = val.rstrip("/") if key == "plex_url" else val
     if key == "plex_token" and re.search(r"[^\x21-\x7e]", val):
         raise ValueError("The token contains characters Plex never uses.")
     return val
