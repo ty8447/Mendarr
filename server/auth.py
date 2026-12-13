@@ -6,6 +6,7 @@ from . import db
 COOKIE = "audiofix_session"
 SHORT, LONG = 12 * 3600, 30 * 86400   # idle lifetime without / with "keep me signed in"
 MIN_PASSWORD = 10
+OLDEST = 90 * 86400  # however active it is, a session ends after this
 TRUSTED = [ipaddress.ip_network(x.strip(), strict=False) for x in os.environ.get("TRUSTED_PROXIES", "").split(",") if x.strip()]
 
 _scrypt_slots = threading.BoundedSemaphore(2)  # each hash needs 32 MB; don't let login spam exhaust memory
@@ -85,9 +86,9 @@ def start_session(user_id, remember, ip, agent):
 def session_user(token):
     if not token:
         return None
-    s = db.one("SELECT s.seen, s.ttl, u.id, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE token_hash=?", _digest(token))
+    s = db.one("SELECT s.seen, s.ttl, s.created, u.id, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE token_hash=?", _digest(token))
     now = time.time()
-    if not s or s["seen"] + s["ttl"] < now:
+    if not s or s["seen"] + s["ttl"] < now or s["created"] + OLDEST < now:
         return None
     if now - s["seen"] > 60:
         db.run("UPDATE sessions SET seen=? WHERE token_hash=?", now, _digest(token))

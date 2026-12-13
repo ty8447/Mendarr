@@ -17,12 +17,25 @@ TYPES = {
 }
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect would take the Plex token or a notification to an address nobody entered."""
+    def redirect_request(self, *args):
+        return None
+
+
+_open = urllib.request.build_opener(_NoRedirects).open
+MAX_ANSWER = 64 * 1024 * 1024
+
+
 def http(url, data=None, headers=None, timeout=30):
     if not url.startswith(("http://", "https://")):
         raise ValueError("address must start with http:// or https://")
     req = urllib.request.Request(url, data=data, headers={"User-Agent": f"plex-audiofix/{config.VERSION}", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    with _open(req, timeout=timeout) as r:
+        answer = r.read(MAX_ANSWER + 1)
+    if len(answer) > MAX_ANSWER:
+        raise ValueError("the answer is too large")
+    return answer
 
 
 def deliver(kind, cfg, event, message):
@@ -40,6 +53,8 @@ def deliver(kind, cfg, event, message):
 def explain(e):
     """A readable reason that can't contain the secret address."""
     if isinstance(e, urllib.error.HTTPError):
+        if 300 <= e.code < 400:
+            return "it redirects to another address; enter that one instead"
         return {401: "the token was rejected", 403: "access was refused", 404: "the address or token is wrong"}.get(e.code, f"it answered with error {e.code}")
     return str(getattr(e, "reason", None) or type(e).__name__)
 

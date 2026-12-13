@@ -49,7 +49,7 @@ class Case(unittest.TestCase):
         patch = mock.patch.dict(os.environ, MEDIA_DIRS=self.root)
         patch.start()
         self.addCleanup(patch.stop)
-        db.init(os.path.join(self.dir, "state.db"))
+        db.init(os.path.join(self.dir, "config", "state.db"))
         self.engine = web.engine = engine_module.engine = Engine()
         auth.throttle = auth.Throttle()
 
@@ -273,7 +273,7 @@ class Scanning(Case):
         self.assertEqual(langs(p), "eng/jpn")
 
     def test_upgrade_from_old_database(self):
-        path = os.path.join(self.dir, "old.db")
+        path = os.path.join(self.dir, "config", "old.db")
         c = sqlite3.connect(path)
         c.execute("CREATE TABLE files(path TEXT PRIMARY KEY, size INT, mtime REAL, status TEXT, detail TEXT, tries INT, checked REAL)")
         p = make(self.file("movies", "A", "a.mkv"), ["eng", "jpn"])
@@ -361,6 +361,116 @@ class Security(Case):
         c = self.client(signed_in=False)
         for path in ("/static/../web.py", "/static/%2e%2e/web.py", "/static/..%2fweb.py"):
             self.assertEqual(c.get(path).status_code, 404)
+
+
+class OnlyRootFolders(Case):
+    """Files outside the root folders must never be read, listed or changed."""
+    def library(self, **settings):
+        movie, photo = make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"]), make(self.file("photos", "Trip", "b.mp4"), ["jpn", "eng"])
+        self.scan(**settings)
+        return movie, photo
+
+    def assert_gone(self, c, photo):
+        for url in ("/api/titles?q=Trip", "/api/titles?q=photos", "/api/titles", "/api/queue", "/api/history", "/api/logs", "/api/status"):
+            r = c.get(url)
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("photos", r.text, url)
+            self.assertNotIn("Trip", r.text, url)
+        self.assertEqual(db.value("SELECT COUNT(*) FROM titles WHERE path LIKE '%photos%'"), 0)
+        self.assertEqual(langs(photo), "jpn/eng")
+
+    def test_removed_folder_disappears_at_once(self):
+        movie, photo = self.library(dry_run=False)
+        c = self.client()
+        fid, tid = db.one("SELECT id, title_id FROM media WHERE path=?", photo).values()
+        db.run("INSERT INTO jobs(media_id, path, label, state, source, finished) VALUES(?,?,'Trip','failed','scan',1)", fid, photo)
+        engine_module.log_buffer.handle(engine_module.logging.LogRecord("x", 40, "", 0, f"{photo}: broken", (), None))
+        cached = os.path.join(self.dir, "config", "posters", f"{tid}-0.jpg")
+        os.makedirs(os.path.dirname(cached))
+        open(cached, "w").close()
+        self.assertEqual(c.put("/api/settings", json=dict(changes=dict(media_dirs=[self.file("movies")]))).status_code, 200)
+        self.assert_gone(c, photo)  # no scan in between
+        self.assertFalse(os.path.exists(cached))
+        self.assertIsNotNone(self.status(movie))
+        for method, url in (("get", f"files/{fid}"), ("get", f"titles/{tid}"), ("get", f"titles/{tid}/poster"), ("post", f"files/{fid}/scan"),
+                            ("post", f"files/{fid}/fix"), ("post", f"titles/{tid}/fix"), ("post", f"titles/{tid}/scan")):
+            self.assertEqual(getattr(c, method)("/api/" + url, **(dict(json={}) if method == "post" else {})).status_code, 404, url)
+
+    def test_startup_cleans_up(self):
+        _, photo = self.library()
+        with mock.patch.dict(os.environ, MEDIA_DIRS=self.file("movies")), mock.patch.object(engine_module.threading, "Thread"):
+            self.engine.start()
+            self.assert_gone(self.client(), photo)
+
+    def test_folder_removed_while_a_file_is_being_read_or_fixed(self):
+        _, photo = self.library(dry_run=False)
+        db.run("DELETE FROM jobs WHERE path!=?", photo)
+        real = media._execute
+
+        def slow(cmd, *a):
+            config.save(dict(media_dirs=[self.file("movies")]))
+            self.engine.enforce_folders()
+            real(["sleep", "30"], *a)
+        start = time.time()
+        with mock.patch.object(media, "_execute", side_effect=slow):
+            self.drain()
+        self.assertLess(time.time() - start, 5)
+        self.assert_gone(self.client(), photo)
+        config.save(dict(media_dirs=[self.root]))
+        probe = media.probe
+
+        def switch(path):
+            config.save(dict(media_dirs=[self.file("movies")]))
+            self.engine.enforce_folders()
+            return probe(path)
+        with mock.patch.object(media, "probe", side_effect=switch):
+            self.engine.look(photo)
+        self.assertIsNone(self.status(photo))
+
+    def test_links_cannot_lead_outside(self):
+        movie, photo = self.library(dry_run=False, media_dirs=[self.file("movies")])
+        link, folder = self.file("movies", "A", "link.mp4"), self.file("movies", "B")
+        os.symlink(photo, link)
+        os.symlink(self.file("photos", "Trip"), folder)
+        with open(self.file("photos", "private.jpg"), "wb") as f:
+            f.write(b"\xff\xd8\xffprivate")
+        os.symlink(self.file("photos", "private.jpg"), self.file("movies", "A", "poster.jpg"))
+        self.engine.run_scan()
+        for p in (link, os.path.join(folder, "b.mp4")):
+            self.engine.look(p, "webhook")
+            self.assertIsNone(self.status(p))
+        self.assertEqual(self.client().get(f"/api/titles/{db.value('SELECT id FROM titles')}/poster").status_code, 404)
+        os.remove(movie)  # swapped for a link after it was queued
+        os.symlink(photo, movie)
+        self.drain()
+        self.assertEqual(langs(photo), "jpn/eng")
+        self.assertTrue(os.path.islink(movie))
+
+    def test_planted_temporary_file_is_not_followed(self):
+        movie, photo = self.library(dry_run=False, media_dirs=[self.file("movies")])
+        os.symlink(photo, media.tmp_path(movie))
+        self.drain()
+        self.assertEqual((langs(movie), langs(photo)), ("eng/jpn", "jpn/eng"))
+
+    def test_playlist_pretending_to_be_a_video(self):
+        _, photo = self.library(media_dirs=[self.file("movies")])
+        for name, text in (("c.mp4", f"ffconcat version 1.0\nfile '{photo}'\n"),
+                           ("d.mp4", f"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nfile://{photo}\n#EXT-X-ENDLIST\n")):
+            with open(self.file("movies", "A", name), "w") as f:
+                f.write(text)
+            with self.assertRaises(RuntimeError):
+                media.probe(f.name)
+
+    def test_container_folders_are_refused(self):
+        c = self.client()
+        for p in ("/", "/etc", "/proc/self", "/usr/lib", os.path.join(self.dir, "config"), os.path.dirname(web.STATIC)):
+            self.assertIn("media_dirs", config.save(dict(media_dirs=[p])), p)
+            if p != "/":
+                self.assertEqual(c.get("/api/folders", query_string=dict(path=p)).status_code, 400, p)
+            with mock.patch.dict(os.environ, MEDIA_DIRS=p):
+                self.assertEqual(config.roots(), [])
+        names = c.get("/api/folders?path=/").json["folders"]
+        self.assertFalse({"etc", "proc", "root", "usr"} & set(names))
 
 
 class Webhook(Case):
@@ -518,6 +628,49 @@ class SystemPages(Case):
         c = self.client()
         self.assertEqual(c.post("/api/account", json=dict(current=PASSWORD, username="sam")).json, {"user": "sam"})
         self.assertEqual(c.get("/api/session").json["user"], "sam")
+
+
+class SecretsStayHome(Case):
+    def test_saved_token_never_goes_to_a_new_address(self):
+        good, evil = "http://plex:32400", "http://evil.example"
+        with mock.patch.dict(os.environ, PLEX_URL=good, PLEX_TOKEN="real"):
+            self.assertIn("plex_url", config.save(dict(plex_url=evil)))
+            self.assertEqual(config.save(dict(plex_url=evil, plex_token="fake")), {})
+            self.assertIn("plex_url", config.save({}, ["plex_token"]))  # would pair the container's token with evil
+            self.assertEqual(config.save({}, ["plex_token", "plex_url"]), {})
+            self.assertEqual((config.get("plex_url"), config.get("plex_token")), (good, "real"))
+        self.assertEqual(config.save(dict(plex_url=good, plex_token="typed")), {})
+        self.assertEqual(config.save(dict(plex_url=good, plex_path_map=[])), {})
+        self.assertIn("plex_url", config.save(dict(plex_url=evil)))
+        self.assertEqual(config.save(dict(plex_token="")), {})
+
+    def test_redirects_are_not_followed(self):
+        seen = []
+
+        class Fake(BaseHTTPRequestHandler):
+            def do_GET(s):
+                seen.append(s.path)
+                s.send_response(302)
+                s.send_header("Location", "/stolen")
+                s.end_headers()
+
+            def log_message(s, *a):
+                pass
+        srv = HTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with self.assertRaises(OSError) as e:
+            connections.http(f"http://127.0.0.1:{srv.server_port}/a", headers={"X-Plex-Token": "t"})
+        self.assertIn("redirects", connections.explain(e.exception))
+        e.exception.close()
+        self.assertEqual(seen, ["/a"])
+
+    def test_sessions_end_eventually(self):
+        c = self.client()
+        self.assertEqual(c.get("/api/status").status_code, 200)
+        db.run("UPDATE sessions SET created=created-?", auth.OLDEST)
+        self.assertEqual(c.get("/api/status").status_code, 401)
 
 
 class PlexAddress(Case):

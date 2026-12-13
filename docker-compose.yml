@@ -5,6 +5,12 @@ services:
     image: plex-audiofix:latest
     container_name: plex-audiofix
     restart: unless-stopped
+    read_only: true                           # the container can only write to /config, /data and /tmp
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE]  # used at startup to drop from root to PUID:PGID
+    pids_limit: 200
     ports:
       - 8787:8787                             # web UI and Sonarr/Radarr webhook
     environment:
