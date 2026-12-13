@@ -3,7 +3,7 @@ import hashlib, hmac, ipaddress, os, secrets, threading, time
 
 from . import db
 
-COOKIE = "audiofix_session"
+COOKIE = "audiofix_session"  # from the old name, so nobody is signed out by the update
 SHORT, LONG = 12 * 3600, 30 * 86400   # idle lifetime without / with "keep me signed in"
 MIN_PASSWORD = 10
 OLDEST = 90 * 86400  # however active it is, a session ends after this

@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from . import db
 from .media import LANGUAGES, norm, plan
 
-VERSION = "2.3.0"
+VERSION = "3.0.0"
 
 ORIGINAL = "original"  # in a ranking: the language the title was made in, as known by Sonarr or Radarr
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
@@ -44,6 +44,15 @@ SETTINGS = {
     "plex_path_map": ("PLEX_PATH_MAP", "", _csv),
     "arr_path_map": ("ARR_PATH_MAP", "", _csv),
     "webhook_require_key": ("WEBHOOK_REQUIRE_KEY", "true", _bool),
+    "issues_auto": ("REPAIR_ISSUES", "false", _bool),
+    "issue_types": ("ALLOWED_ISSUE_TYPES", "video,audio,subtitles", lambda s: [x.lower() for x in _csv(s)]),
+    "issues_close": ("AUTOCLOSE_ISSUES", "true", _bool),
+    "issues_whole_show": ("ALLOW_SERIES_SCOPE", "false", _bool),
+    "issues_poll_minutes": ("POLL_MINUTES", "10", int),
+    "issues_retry_hours": ("RETRY_HOURS", "6", int),
+    "issues_max_searches": ("MAX_ATTEMPTS", "3", int),
+    "allowed_hosts": ("ALLOWED_HOSTS", "", lambda s: [x.lower() for x in _csv(s)]),
+    "check_updates": ("CHECK_UPDATES", "true", _bool),
     "log_level": ("LOG_LEVEL", "info", lambda s: s.strip().lower()),
     "backup_interval_days": ("BACKUP_INTERVAL_DAYS", "7", int),
     "backup_retention_days": ("BACKUP_RETENTION_DAYS", "28", int),
@@ -55,7 +64,9 @@ SETTINGS = {
 SECRET = {"plex_token"}
 BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
 NUMBERS = {"interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
-           "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days")}
+           "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days"),
+           "issues_poll_minutes": (1, 1440, "minutes"), "issues_retry_hours": (1, 720, "hours"), "issues_max_searches": (1, 20, "searches")}
+ISSUE_TYPES = ("video", "audio", "subtitles", "other")
 CHOICES = {"same_language": ("file", "most", "fewest"), "untagged_language": ("", *LANGUAGES), "log_level": ("debug", "info", "warning"), "ui_theme": ("auto", "dark", "light"), "ui_time_format": ("12h", "24h")}
 # Parts of the container that are never media, whatever MEDIA_DIRS or the settings page say.
 SYSTEM = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr")
@@ -112,10 +123,19 @@ def validate(key, val):
         if not isinstance(val, dict):
             raise ValueError("Must be a ranking for each folder.")
         return {os.path.normpath(folder): validate("preferred_languages", langs) for folder, langs in val.items() if langs}
-    if key in ("media_dirs", "preferred_languages", "plex_path_map", "arr_path_map"):
+    if key in ("media_dirs", "preferred_languages", "plex_path_map", "arr_path_map", "allowed_hosts", "issue_types"):
         if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
             raise ValueError("Must be a list.")
         val = [x.strip() for x in val if x.strip()]
+        if key == "issue_types":
+            if not set(val) <= set(ISSUE_TYPES):
+                raise ValueError("Choose from the list.")
+            return [x for x in ISSUE_TYPES if x in val]
+        if key == "allowed_hosts":
+            val = list(dict.fromkeys(x.lower() for x in val))
+            if bad := [x for x in val if not re.fullmatch(r"[a-z0-9.*_-]{1,253}", x)]:
+                raise ValueError(f"{bad[0]} isn't a host name or IP address. Leave out http:// and the port.")
+            return val
         if key == "preferred_languages":
             val = list(dict.fromkeys(norm_rank(x) for x in val))
             if not val:

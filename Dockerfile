@@ -3,7 +3,7 @@ RUN apk add --no-cache ffmpeg mkvtoolnix tzdata su-exec
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY audiofix.py entrypoint.sh ./
+COPY mendarr.py entrypoint.sh ./
 COPY server ./server
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 VOLUME /config

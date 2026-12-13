@@ -1,19 +1,19 @@
 <?xml version="1.0"?>
 <Container version="2">
-  <Name>plex-audiofix</Name>
-  <Repository>ghcr.io/ty8447/plex-audiofix:latest</Repository>
-  <Registry>https://github.com/ty8447/plex-audiofix</Registry>
+  <Name>mendarr</Name>
+  <Repository>ghcr.io/ty8447/mendarr:latest</Repository>
+  <Registry>https://github.com/ty8447/mendarr</Registry>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Overview>Puts your preferred-language audio track first and default in every MKV/MP4 so Plex downloads play the right language. Lossless remux. Scans hourly and fixes new imports instantly via a Sonarr/Radarr webhook. Web UI with login to browse the library, watch progress and change settings.</Overview>
+  <Overview>Repairs media issues reported in Seerr by having Sonarr or Radarr fetch a different release, and puts your preferred-language audio track first and default in every MKV/MP4 so Plex downloads play the right language. Lossless remux. Scans hourly and fixes new imports instantly via a Sonarr/Radarr webhook. Web UI with login to browse the library, watch progress and change settings.</Overview>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
-  <Icon>https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png</Icon>
+  <Icon>https://raw.githubusercontent.com/ty8447/mendarr/main/unraid/icon.png</Icon>
   <ExtraParams>--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --cap-add=DAC_OVERRIDE --pids-limit=200</ExtraParams>
   <Category>MediaServer:Video Tools:</Category>
   <Config Name="Web UI port" Target="8787" Default="8787" Mode="tcp" Description="Web UI, also used by the Sonarr/Radarr webhook" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
   <Config Name="Data" Target="/data" Default="/mnt/user/data" Mode="rw" Description="Map this EXACTLY like Sonarr/Radarr do (same host folder, same container path) so no path mapping is needed." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
-  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/plex-audiofix" Mode="rw" Description="Database and settings" Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/plex-audiofix</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/mendarr" Mode="rw" Description="Database and settings" Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/mendarr</Config>
   <Config Name="Media folders" Target="MEDIA_DIRS" Default="/data/media" Mode="" Description="Comma-separated container paths to watch" Type="Variable" Display="always" Required="true" Mask="false">/data/media</Config>
   <Config Name="Preferred languages" Target="PREFERRED_LANGUAGES" Default="eng" Mode="" Description="Ranking, best first, e.g. eng or eng,spa. &quot;original&quot; stands for the language a title was made in. Easier to set in the web UI." Type="Variable" Display="always" Required="true" Mask="false">eng</Config>
   <Config Name="Dry run" Target="DRY_RUN" Default="true" Mode="" Description="true = only show what would change. Turn off here or in the web UI. A value saved in the web UI takes priority." Type="Variable" Display="always" Required="true" Mask="false">true</Config>

@@ -1,7 +1,7 @@
 """Everything that touches a media file: reading tracks, deciding the order, and the lossless remux."""
 import json, os, re, shutil, subprocess, tempfile, time
 
-TMP = ".audiofix-"
+TMP = ".audiofix-"  # from the old name, so that leftovers of earlier versions are still recognized
 
 # ISO 639-2/B code: (name, other spellings that mean the same language)
 LANGUAGES = {
