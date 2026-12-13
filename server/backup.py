@@ -3,8 +3,8 @@ import contextlib, logging, os, re, sqlite3, threading, time, zipfile
 
 from . import config, db
 
-log = logging.getLogger("audiofix")
-NAME = re.compile(r"plex-audiofix_(scheduled|manual)_v[\d.]+_\d{4}\.\d\d\.\d\d_\d\d\.\d\d\.\d\d\.zip")
+log = logging.getLogger("mendarr")
+NAME = re.compile(r"(?:mendarr|plex-audiofix)_(scheduled|manual)_v[\d.]+_\d{4}\.\d\d\.\d\d_\d\d\.\d\d\.\d\d\.zip")
 _lock = threading.Lock()
 
 
@@ -15,7 +15,7 @@ def folder():
 def create(kind="manual"):
     with _lock:
         os.makedirs(folder(), mode=0o700, exist_ok=True)
-        name = f"plex-audiofix_{kind}_v{config.VERSION}_{time.strftime('%Y.%m.%d_%H.%M.%S')}.zip"
+        name = f"mendarr_{kind}_v{config.VERSION}_{time.strftime('%Y.%m.%d_%H.%M.%S')}.zip"
         copy, part = os.path.join(folder(), ".state.db"), os.path.join(folder(), ".part")
         try:
             with contextlib.closing(sqlite3.connect(copy)) as out:

@@ -1,9 +1,9 @@
 # Alternative to the Unraid template: Compose Manager plugin or `docker compose up -d --build`
 services:
-  plex-audiofix:
+  mendarr:
     build: .
-    image: plex-audiofix:latest
-    container_name: plex-audiofix
+    image: mendarr:latest
+    container_name: mendarr
     restart: unless-stopped
     read_only: true                           # the container can only write to /config, /data and /tmp
     tmpfs: [/tmp]
@@ -12,7 +12,7 @@ services:
     cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE]  # used at startup to drop from root to PUID:PGID
     pids_limit: 200
     ports:
-      - 8787:8787                             # web UI and Sonarr/Radarr webhook
+      - 8787:8787                             # web UI and webhooks
     environment:
       - TZ=America/New_York
       - PUID=99                               # user and group that own your media (Unraid: 99 and 100)
@@ -28,5 +28,5 @@ services:
       - NOTIFY_URL=                           # Discord webhook or ntfy URL; more options in Settings > Connect
       - TRUSTED_PROXIES=                      # address of your reverse proxy, if you use one, e.g. 172.18.0.0/16
     volumes:
-      - /mnt/user/appdata/plex-audiofix:/config
+      - /mnt/user/appdata/mendarr:/config
       - /mnt/user/data:/data                  # same mapping as Sonarr/Radarr

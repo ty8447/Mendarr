@@ -214,6 +214,31 @@ details.season > summary .mark svg { transform: none !important; } .markcell { w
 .pickbar { position: sticky; top: calc(var(--head-h) + 72px); z-index: 8; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 4px; background: var(--raise); box-shadow: 0 4px 16px #0006; }
 .poster.picked { box-shadow: 0 0 0 3px var(--accent); } tr.picked > td { background: var(--picked); }
 .choices { display: grid; gap: 8px; } .choice { display: grid; gap: 2px; text-align: left; padding: 11px 14px; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: pointer; } .choice:hover { border-color: var(--accent); background: var(--raise); }
+.size-small { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 14px 12px; } .size-large { grid-template-columns: repeat(auto-fill, minmax(206px, 1fr)); }
+[data-rows] > * { scroll-margin-top: calc(var(--head-h) + 74px); }
+.jump { position: fixed; right: 0; top: calc(var(--head-h) + 62px); bottom: 4px; width: 26px; z-index: 7; display: flex; flex-direction: column; justify-content: space-between; }
+.jump button { flex: 1; min-height: 0; border: 0; background: none; padding: 0; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; color: var(--text); }
+.jump button:hover:not(:disabled) { color: var(--accent); } .jump button:disabled { color: var(--dim); opacity: .35; cursor: default; }
+main:has(.jump) { padding-right: 38px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px 48px; padding: 16px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.legend > div { display: grid; gap: 5px; align-content: start; } .legend > div span { display: flex; align-items: center; gap: 8px; } .legend > div i { width: 28px; height: 12px; border-radius: 3px; }
+.legend dl { display: grid; grid-template-columns: repeat(auto-fit, 130px 70px); gap: 4px 10px; margin: 0; flex: 1; } .legend dt { font-weight: 600; } .legend dd { margin: 0; color: var(--dim); }
+.sorter { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; } .sorter:hover { color: var(--accent); }
+.arrow svg { width: 14px; height: 14px; transform: rotate(-90deg); } .arrow.down svg { transform: rotate(90deg); }
+.info-chips { display: flex; flex-wrap: wrap; gap: 7px; } .info-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 3px; background: var(--raise); font-size: 13px; overflow-wrap: anywhere; } .info-chip svg { width: 15px; height: 15px; flex: none; } a.info-chip:hover { color: var(--accent); }
+.count { padding: 1px 8px; border-radius: 3px; font-size: 13px; font-weight: 600; color: #fff; background: #1f7a4a; } .count.todo { background: #a86200; } .impaired .count.todo { background: #8a5200; border: 1px dashed #fff; }
+table.dense td, table.dense th { padding-top: 6px; padding-bottom: 6px; }
+.status-mark.warning { --mark: #a86200; } .markcell .status-mark { width: 20px; height: 20px; } .markcell .status-mark svg { width: 12px; height: 12px; }
+.about { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 7px 16px; margin: 0; } .about dt { font-weight: 600; text-align: right; } .about dd { margin: 0; overflow-wrap: anywhere; }
+.changes { margin: 0; padding-left: 20px; display: grid; gap: 4px; } .installed { margin-left: 10px; vertical-align: middle; }
+kbd { display: inline-block; padding: 2px 8px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; background: var(--raise); font: inherit; font-size: 13px; }
+.results .art { width: 34px; flex: none; border-radius: 2px; } .results .art span { display: none; }
+.issue-art { width: 46px; } .issue-art + td { min-width: 170px; } .issue-art .art { width: 38px; border-radius: 2px; } .issue-state { min-width: 150px; gap: 5px; } .issue-state .row { flex-wrap: nowrap; } .issue-state .bar { flex: 1; min-width: 60px; max-width: 320px; }
+.btn.textual { white-space: normal; text-align: left; padding: 0; min-height: 0; } .clip { max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); background: var(--raise); overflow-wrap: anywhere; }
+.timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; max-height: 300px; overflow: auto; } .timeline li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; } .timeline li > div { display: grid; overflow-wrap: anywhere; }
+.timeline .status-mark { width: 20px; height: 20px; } .timeline .status-mark svg { width: 12px; height: 12px; }
+.card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; width: 100%; }
 .list-end { text-align: center; color: var(--dim); padding: 18px 0 6px; }
 .track { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; }
 .rank { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: 100%; max-width: 460px; } .tracks .rank { max-width: none; }
@@ -224,9 +249,26 @@ details.season > summary .mark svg { transform: none !important; } .markcell { w
 .grip:hover { color: var(--text); } .grip svg { stroke-width: 3.2; stroke-linecap: round; } .dragging .grip { cursor: grabbing; }
 .place { min-width: 1.2em; color: var(--dim); }
 .tracks .t2 { color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
-#toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 50; max-width: min(380px, calc(100vw - 36px)); }
-.toast { padding: 11px 16px; border-radius: 4px; background: #e3e8eb; color: #14181b; box-shadow: 0 6px 24px #0007; }
-.toast.bad { background: #ffc9c4; color: #40110d; }
+.status-mark { flex: none; width: 24px; height: 24px; border-radius: 50%; display: inline-grid; place-items: center; color: #fff; background: var(--mark); }
+.status-mark svg { width: 15px; height: 15px; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
+.ok { --mark: #1f8f52; } .bad { --mark: #cf3b30; } .info { --mark: #2f74b5; }
+.impaired .ok { --mark: #0072b2; } .impaired .bad { --mark: #c04e00; } .impaired .info { --mark: #6b7780; }
+.test { display: inline-flex; align-items: center; gap: 8px; }
+.test-result { display: inline-grid; place-items: center; width: 24px; height: 24px; }
+.test-result .status-mark { animation: pop .18s ease-out; }
+.spinner { width: 20px; height: 20px; border: 3px solid var(--track); border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#toasts { position: fixed; inset: auto 18px 18px auto; margin: 0; padding: 0; border: 0; background: none; overflow: visible; color: inherit; width: min(340px, calc(100vw - 36px)); }
+#toasts:popover-open { display: grid; gap: 10px; }
+.toast { position: relative; overflow: hidden; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px 8px 14px 14px; border-radius: 6px;
+  background: var(--raise); color: var(--text); border: 1px solid var(--line); border-left: 4px solid var(--mark); box-shadow: 0 8px 28px #0008; animation: slide-in .2s ease-out; }
+.toast-text { display: grid; gap: 1px; overflow-wrap: anywhere; } .toast-text b + span { color: var(--dim); }
+.toast-time { position: absolute; left: 0; bottom: 0; width: 100%; height: 3px; background: var(--mark); transform-origin: left; animation: run-out 4.5s linear forwards; }
+.toast.bad .toast-time { animation-duration: 10s; } .toast:hover .toast-time, .toast:focus-within .toast-time { animation-play-state: paused; }
+@keyframes run-out { to { transform: scaleX(0); } }
+@keyframes slide-in { from { transform: translateX(24px); opacity: 0; } }
+@keyframes pop { from { transform: scale(.5); } }
+@keyframes turn { to { transform: rotate(1turn); } }
 
 @media (max-width: 860px) {
   .side { transform: translateX(-100%); visibility: hidden; transition: transform .18s, visibility .18s; box-shadow: 0 0 40px #000a; }
@@ -244,4 +286,4 @@ details.season > summary .mark svg { transform: none !important; } .markcell { w
   .log div span:last-child { grid-column: 1 / -1; }
   .head .btn span, .head > .grow { display: none; }
 }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } .toast, .status-mark { animation: none !important; } .spinner { animation-duration: 3s; } }

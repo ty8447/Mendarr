@@ -1,11 +1,11 @@
 """Notification connections: where to send messages, and for which events."""
-import json, logging, os, re, time, urllib.error, urllib.request
+import json, logging, os, re, socket, time, urllib.error, urllib.request
 from urllib.parse import urlsplit
 
 from . import config, db
 
-log = logging.getLogger("audiofix")
-EVENTS = {"fixed": "On File Fixed", "failed": "On Fix Failed", "health": "On Health Issue"}
+log = logging.getLogger("mendarr")
+EVENTS = {"fixed": "On File Fixed", "failed": "On Fix Failed", "health": "On Health Issue", "issue": "On Reported Issue"}
 
 # type: (label, {field: (label, secret, help)})
 TYPES = {
@@ -30,7 +30,7 @@ MAX_ANSWER = 64 * 1024 * 1024
 def http(url, data=None, headers=None, timeout=30, method=None):
     if not url.startswith(("http://", "https://")):
         raise ValueError("address must start with http:// or https://")
-    req = urllib.request.Request(url, data=data, method=method, headers={"User-Agent": f"plex-audiofix/{config.VERSION}", **(headers or {})})
+    req = urllib.request.Request(url, data=data, method=method, headers={"User-Agent": f"Mendarr/{config.VERSION}", **(headers or {})})
     with _open(req, timeout=timeout) as r:
         answer = r.read(MAX_ANSWER + 1)
     if len(answer) > MAX_ANSWER:
@@ -45,7 +45,7 @@ def deliver(kind, cfg, event, message):
     elif kind == "telegram":
         as_json(f"https://api.telegram.org/bot{cfg['token']}/sendMessage", {"chat_id": cfg["chat_id"], "text": message[:4000]})
     elif kind == "ntfy":
-        http(cfg["url"], message.encode(), {"Title": "plex-audiofix"}, 15)
+        http(cfg["url"], message.encode(), {"Title": "Mendarr"}, 15)
     else:
         as_json(cfg["url"], {"event": event, "message": message})
 
@@ -56,7 +56,16 @@ def explain(e):
         if 300 <= e.code < 400:
             return "it redirects to another address; enter that one instead"
         return {401: "the token was rejected", 403: "access was refused", 404: "the address or token is wrong"}.get(e.code, f"it answered with error {e.code}")
-    return str(getattr(e, "reason", None) or type(e).__name__)
+    e = getattr(e, "reason", None) or e
+    if isinstance(e, TimeoutError):
+        return "it took too long to answer"
+    if isinstance(e, socket.gaierror):
+        return "that name can't be found"
+    if isinstance(e, ConnectionRefusedError):
+        return "nothing answers at that address and port"
+    if isinstance(e, OSError) and e.strerror:
+        return e.strerror
+    return e if isinstance(e, str) else type(e).__name__
 
 
 def notify(event, message):

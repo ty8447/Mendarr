@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""plex-audiofix: make the preferred-language audio track the FIRST and DEFAULT audio track,
-so Plex "original quality" downloads (which play the first track) use the right language.
+"""Mendarr: puts the audio tracks of movies and shows in the order you want, and repairs files people report in Seerr.
 
 Usage:
-  audiofix.py                  run forever: web UI, scheduled scans, Sonarr/Radarr webhook
-  audiofix.py --once           one scan (and fixes, unless dry run), then exit
-  audiofix.py probe FILE...    show audio/track order of files (proof step)
-  audiofix.py fix FILE...      fix specific files now (ignores dry run)
-  audiofix.py reset-password   set a new web UI password and sign everyone out
+  mendarr.py                  run forever: web UI, scheduled scans, webhooks
+  mendarr.py --once           one scan (and fixes, unless dry run), then exit
+  mendarr.py probe FILE...    show audio/track order of files (proof step)
+  mendarr.py fix FILE...      fix specific files now (ignores dry run)
+  mendarr.py reset-password   set a new web UI password and sign everyone out
 """
 import getpass, logging, os, signal, sys, time
 
 from server import config, connections, db, media
 
-log = logging.getLogger("audiofix")
+log = logging.getLogger("mendarr")
 DB = os.environ.get("STATE_DB", "/config/state.db")
 
 
@@ -77,7 +76,7 @@ def main():
     log.addHandler(log_buffer)
     log.setLevel(config.get("log_level").upper() if config.get("log_level") in config.CHOICES["log_level"] else "INFO")
     connections.import_notify_url()
-    log.info("plex-audiofix %s | watching %s | preferred=%s | dry_run=%s", config.VERSION, config.get("media_dirs"),
+    log.info("Mendarr %s | watching %s | preferred=%s | dry_run=%s", config.VERSION, config.get("media_dirs"),
              config.get("preferred_languages"), config.get("dry_run"))
 
     def stop(*_):

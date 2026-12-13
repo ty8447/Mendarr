@@ -1,11 +1,15 @@
 <img src="unraid/icon.png" width="96" alt="">
 
-# plex-audiofix
+# Mendarr
 
-Plex "Original quality" downloads copy the file as-is, and the offline player plays the **first**
-audio track. This container makes your preferred-language track the first and default audio track
-(MKV via mkvmerge, MP4 via ffmpeg; lossless remux, nothing re-encoded), with a web UI in the style of
-Sonarr and Radarr to see and control it.
+Mends the media you already have, next to Sonarr, Radarr and Seerr, with a web UI in the same style:
+- **Audio order:** Plex "Original quality" downloads copy the file as-is, and the offline player plays the **first** audio track.
+  Mendarr puts the tracks in the order of your languages (MKV via mkvmerge, MP4 via ffmpeg; lossless remux, nothing re-encoded).
+- **Reported issues:** when someone reports a bad file in Seerr, it has Sonarr or Radarr download a different release and closes the
+  issue once the new file is in place.
+- **Broken files:** finds files that can't be read and can ask for a new copy.
+
+It was called plex-audiofix before version 3, and includes what overseerr-redownload did.
 
 How it runs on its own:
 - **New imports:** Sonarr/Radarr send a webhook, and the file is fixed seconds after import.
@@ -22,10 +26,14 @@ that right after installing.
   file's audio tracks in playing order.
 - **Per title:** different preferred languages (for example Japanese for one anime), or stop monitoring it.
 - **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
+- **Wanted:** single files that need fixing, wait for a torrent, lack your language or have errors, with actions for many at once.
+- **Issues:** what people reported in Seerr, what is being done about it and what needs you.
 - **Activity:** live progress, speed and time left for the current file, the queue, pause, cancel, and history.
 - **Settings:** laid out like Sonarr: Media Management (root folders, dry run), Profiles (languages), Connect (Plex, the
   Sonarr/Radarr webhook, notifications), General (sign-in, API key, log level, backups) and UI (theme, dates).
-- **System:** health, disk space, scheduled tasks you can run by hand, backups and logs.
+- **System:** health, disk space, scheduled tasks you can run by hand, backups, updates and events.
+
+Press `?` for keyboard shortcuts.
 
 Posters come from Plex, Jellyfin or Emby when connected, or from `poster.jpg` in the title's folder.
 
@@ -33,11 +41,23 @@ Posters come from Plex, Jellyfin or Emby when connected, or from `poster.jpg` in
 Settings > Profiles holds a list you put in order by dragging. Each file's tracks are put in that order, skipping languages it
 doesn't have; everything else follows in its old order. A root folder or a single title can have its own ranking. **Original
 Language** stands for the language a title was made in, and needs Sonarr or Radarr to be connected. If a track doesn't say which
-language it is, open the file (or use **Set Language** on the title) to write the right one into it.
+language it is, open the file (or use **Set Language** on the title or under Wanted) to write the right one into it.
 
 ### Monitoring
 Works like Sonarr and Radarr: a filled bookmark on a title, season or episode means it is fixed automatically. New episodes
 follow their season, and an upgraded file keeps the choice you made. **Select Titles** in the library changes many at once.
+
+### Reported issues
+Connect Seerr (or Jellyseerr or Overseerr) with Sonarr and Radarr, and open issues show up under **Issues**. Open one and choose
+**Find Another Copy** or **Fix Audio Order**, or turn on **Automatic Repair** to have new issues worked on without asking.
+- It searches for a release you didn't have yet, of at least the same quality, that replaces only what was reported.
+- The file you have is never deleted. It stays until the new one is imported, and only then is the issue closed.
+- An audio issue about a file whose tracks are just in the wrong order is solved without a download. While dry run is on, that waits for you.
+- A report about a whole show waits for you, unless you allow it in Settings > Issues.
+- After 3 searches without a result the issue is left to you.
+
+For new issues to show up at once, copy the webhook address from Settings > Connect > Seerr into Seerr (Settings > Notifications >
+Webhook) and turn on Issue Reported and Issue Reopened. Without it, Seerr is checked every 10 minutes.
 
 ### Files with errors
 Open the file and press **Check File**. It tells an empty, damaged or missing file apart from a permission or disk problem, and
@@ -45,18 +65,27 @@ clears the error if the file works. If it is broken and Sonarr or Radarr manages
 block that release and search again. This never happens on its own, and is refused for files that can be read.
 
 ## Install (Unraid template, recommended)
-1. Create a GitHub repo named `plex-audiofix`, push this folder to `main`. The Actions workflow tests and builds
-   `ghcr.io/<you>/plex-audiofix:latest` (and rebuilds weekly for security updates).
-2. GitHub > your profile > Packages > plex-audiofix > Package settings > change visibility to **Public**
+1. Create a GitHub repo named `mendarr`, push this folder to `main`. The Actions workflow tests and builds
+   `ghcr.io/<you>/mendarr:latest` (and rebuilds weekly for security updates).
+2. GitHub > your profile > Packages > mendarr > Package settings > change visibility to **Public**
    (so Unraid can pull without a login).
-3. Copy `unraid/my-plex-audiofix.xml` to
+3. Copy `unraid/my-mendarr.xml` to
    `/boot/config/plugins/dockerMan/templates-user/` on the Unraid flash drive.
-4. Docker tab > Add Container > Template: **plex-audiofix**. Leave Dry run = true, Apply.
+4. Docker tab > Add Container > Template: **mendarr**. Leave Dry run = true, Apply.
 5. Open the web UI, create your account, and look at Library > Needs fixing once the first scan is done.
    If it looks right, press **Turn off dry run**.
 
-No GitHub? Copy the folder to `/mnt/user/appdata/plex-audiofix/src` and use `docker-compose.yml` with the
+No GitHub? Copy the folder to `/mnt/user/appdata/mendarr/src` and use `docker-compose.yml` with the
 Compose Manager plugin (or `docker compose up -d --build`).
+
+### Moving from plex-audiofix or overseerr-redownload
+In Unraid, edit the plex-audiofix container, change its name to `mendarr`, its repository to `ghcr.io/ty8447/mendarr:latest` and its icon
+to the address below, and leave `/config` mapped to the folder it already has. Your account, settings, library and history stay. If other
+apps reach it by container name, change the name there too.
+
+Stop overseerr-redownload **before** turning on Automatic Repair, or both download a new copy. Its variables `ALLOWED_ISSUE_TYPES`,
+`ALLOW_SERIES_SCOPE`, `AUTOCLOSE_ISSUES`, `POLL_MINUTES`, `RETRY_HOURS` and `MAX_ATTEMPTS` work here too, and `REPAIR_ISSUES=true` turns on
+Automatic Repair. In Seerr, replace its webhook address with the one from Settings > Connect > Seerr.
 
 ### Upgrading from the version without a web UI
 Keep your container settings and `/config` folder. The first scan re-reads every file once (read only) to learn its
@@ -65,20 +94,21 @@ the address with the key and turn on **Require API key**. The container runs as 
 
 Unraid doesn't apply template changes to a container you already have. To add the icon and the WebUI menu entry, edit the
 container, switch to Advanced View and set:
-- Icon URL: `https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png`
+- Icon URL: `https://raw.githubusercontent.com/ty8447/mendarr/main/unraid/icon.png`
 - WebUI: `http://[IP]:[PORT:8787]/`
 
 ## Connect other apps
-Settings > Connect takes an address and API key for each:
+Settings > Connect takes an address and API key for each. **Test All** checks every connection at once; notification services get a
+test message.
 - **Plex, Jellyfin, Emby:** posters, and they read a file again after it was fixed.
 - **Sonarr, Radarr:** original languages, reading fixed files again, and new copies of broken files.
-- **Seerr** (also Jellyseerr and Overseerr): titles somebody requested are fixed first.
+- **Seerr** (also Jellyseerr and Overseerr): reported issues, and titles somebody requested are fixed first.
 
 ## Sonarr and Radarr webhook
-In plex-audiofix, copy the address from Settings > Connect > Webhook. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
-- Name: `plex-audiofix`
+In Mendarr, copy the address from Settings > Connect > Webhook. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
+- Name: `mendarr`
 - Triggers: **On Import**, **On Upgrade** (On Rename optional)
-- URL: the copied address. If they share a custom Docker network, you can use `http://plex-audiofix:8787/api/webhook?apikey=...`
+- URL: the copied address. If they share a custom Docker network, you can use `http://mendarr:8787/api/webhook?apikey=...`
 - Method: POST > Test > Save
 
 Map `/data` the same way Sonarr/Radarr do (TRaSH layout: `/mnt/user/data` -> `/data`) and no path
@@ -98,10 +128,13 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
 - Tokens, API keys and notification secrets are never sent back to the browser, and a saved one is only sent to the address it was
   saved for. Backups do contain them.
 - The API key only opens the webhook and `GET /api/summary` (counts for dashboards such as Homepage, header `X-Api-Key`).
+- **Allowed Hosts** (Settings > General, `ALLOWED_HOSTS`) limits the names and addresses the app answers to, which stops other web
+  sites from posing as it. Include the ones Sonarr and Radarr use for the webhook.
+- Once a day it asks GitHub whether there is a newer version. Turn that off with **Check for Updates** (`CHECK_UPDATES=false`).
 - Traffic on port 8787 is plain HTTP. To reach it from outside your network, use a VPN or put it behind an HTTPS reverse
   proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set `TRUSTED_PROXIES` to the proxy's
   address so sign-in limits see real visitors and cookies are marked `Secure`.
-- Forgot the password? `docker exec -it plex-audiofix python3 /app/audiofix.py reset-password`
+- Forgot the password? `docker exec -it mendarr python3 /app/mendarr.py reset-password`
 
 ## Settings
 Container variables are the starting values. Anything you save in the web UI takes priority over its variable, and Settings
@@ -110,8 +143,8 @@ shows where the two differ. `NOTIFY_URL` is turned into a connection under Setti
 
 ## Command line (optional)
 ```bash
-docker exec plex-audiofix python3 /app/audiofix.py probe "/data/media/tv/Show/Season 01/ep.mkv"
-docker exec plex-audiofix python3 /app/audiofix.py fix   "/data/media/tv/Show/Season 01/ep.mkv"
+docker exec mendarr python3 /app/mendarr.py probe "/data/media/tv/Show/Season 01/ep.mkv"
+docker exec mendarr python3 /app/mendarr.py fix   "/data/media/tv/Show/Season 01/ep.mkv"
 ```
 To prove it works, fix one file, delete the download on your phone, download it again, and play it in airplane mode.
 
@@ -127,6 +160,6 @@ To prove it works, fix one file, delete the download on your phone, download it 
 
 ## Tests
 ```bash
-docker build -t plex-audiofix .
-docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python3 plex-audiofix -m unittest discover -s /app/tests -v
+docker build -t mendarr .
+docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python3 mendarr -m unittest discover -s /app/tests -v
 ```
