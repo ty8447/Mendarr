@@ -1,0 +1,6 @@
+*
+!audiofix.py
+!entrypoint.sh
+!requirements.txt
+!server
+**/__pycache__

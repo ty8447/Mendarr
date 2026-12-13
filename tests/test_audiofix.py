@@ -1,0 +1,418 @@
+"""End-to-end tests on small generated media files. Needs ffmpeg and mkvmerge: run them inside the container with
+docker run --rm -v "$PWD/tests:/app/tests" --entrypoint python3 plex-audiofix -m unittest discover -s /app/tests -v
+"""
+import json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for var in ("MEDIA_DIRS", "PREFERRED_LANGUAGES", "DRY_RUN", "SKIP_HARDLINKED", "PLEX_URL", "PLEX_TOKEN", "NOTIFY_URL",
+            "PLEX_PATH_MAP", "ARR_PATH_MAP", "INTERVAL_MINUTES", "WEBHOOK_REQUIRE_KEY"):
+    os.environ.pop(var, None)
+os.environ["MIN_FILE_AGE_MINUTES"] = "0"
+
+from server import auth, config, db, media  # noqa: E402
+from server.engine import Engine  # noqa: E402
+import server.web as web  # noqa: E402
+
+PASSWORD = "correct horse battery"
+
+
+def make(path, langs, codec="aac", video="mpeg4", chapters=False, seconds=2, default=0):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=d={seconds}:s=320x180:r=10"]
+    for i in range(len(langs)):
+        cmd += ["-f", "lavfi", "-i", f"sine=f={300 + 200 * i}:d={seconds}"]
+    if chapters:
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n"
+                    "[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n")
+        cmd += ["-i", f.name, "-map_metadata", str(len(langs) + 1)]
+    cmd += ["-map", "0:v"]
+    for i, lang in enumerate(langs):
+        cmd += ["-map", f"{i + 1}:a", f"-metadata:s:a:{i}", f"language={lang}", f"-disposition:a:{i}", "default" if i == default else "0"]
+    subprocess.run(cmd + ["-c:v", video, "-c:a", codec, "-f", "matroska" if path.endswith("mkv") else "mp4", path], check=True)
+    return path
+
+
+def langs(path):
+    return media.langs_of(media.probe(path)["tracks"])
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.root = os.path.join(self.dir, "media")
+        os.makedirs(self.root)
+        patch = mock.patch.dict(os.environ, MEDIA_DIRS=self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+        db.init(os.path.join(self.dir, "state.db"))
+        self.engine = web.engine = Engine()
+        auth.throttle = auth.Throttle()
+
+    def file(self, *parts):
+        return os.path.join(self.root, *parts)
+
+    def scan(self, **settings):
+        self.assertEqual(config.save(settings), {})
+        self.engine.run_scan()
+
+    def drain(self):
+        while self.engine.work_one():
+            pass
+
+    def status(self, path):
+        return db.value("SELECT status FROM media WHERE path=?", path)
+
+    def client(self, signed_in=True):
+        c = web.app.test_client()
+        c.environ_base["HTTP_X_REQUESTED_WITH"] = "audiofix"
+        if signed_in:
+            url = "/api/setup" if auth.setup_needed() else "/api/login"
+            self.assertEqual(c.post(url, json=dict(username="cole", password=PASSWORD)).status_code, 200)
+        return c
+
+
+class Remux(Case):
+    def fix(self, path, order=None, languages=None):
+        info = media.probe(path)
+        if order is None:
+            status, audio = media.plan(info["tracks"], ["eng"])
+            self.assertEqual(status, "needs_fix")
+            order = [t["id"] for t in audio]
+        media.remux(path, info, order, languages)
+        self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])
+        return media.probe(path)["tracks"]
+
+    def test_mkv(self):
+        p = make(self.file("a.mkv"), ["jpn", "eng", "fre"])
+        tracks = self.fix(p)
+        self.assertEqual(media.langs_of(tracks), "eng/jpn/fre")
+        self.assertEqual([t["default"] for t in media.audio_of(tracks)], [True, False, False])
+
+    def test_mp4(self):
+        self.assertEqual(media.langs_of(self.fix(make(self.file("a.mp4"), ["jpn", "eng"]))), "eng/jpn")
+
+    def test_mp4_with_chapters(self):
+        p = make(self.file("a.mp4"), ["jpn", "eng"], chapters=True)
+        self.fix(p)
+        out = json.loads(media.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", p]))
+        self.assertEqual([c["tags"]["title"] for c in out["chapters"]], ["One", "Two"])
+
+    def test_m4v_with_eac3(self):
+        self.assertEqual(media.langs_of(self.fix(make(self.file("a.m4v"), ["jpn", "eng"], codec="eac3"))), "eng/jpn")
+
+    def test_manual_order_and_language_tag(self):
+        for ext in ("mkv", "mp4"):
+            p = make(self.file(ext, "a." + ext), ["jpn", "und"])
+            a = media.audio_of(media.probe(p)["tracks"])
+            self.fix(p, [a[1]["id"], a[0]["id"]], {a[1]["id"]: "eng"})
+            self.assertEqual(langs(p), "eng/jpn")
+
+    def test_failed_verification_keeps_original(self):
+        p = make(self.file("a.mkv"), ["jpn", "eng"])
+        with open(p, "rb") as f:
+            before = f.read()
+        with mock.patch.object(media, "_verify", side_effect=RuntimeError("bad")), self.assertRaises(RuntimeError):
+            self.fix(p)
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(os.listdir(self.root), ["a.mkv"])
+
+    def test_file_replaced_during_remux_is_kept(self):
+        p = make(self.file("a.mkv"), ["jpn", "eng"])
+        real = media._verify
+
+        def replace(*a):
+            real(*a)
+            make(p, ["ger", "eng"])
+        with mock.patch.object(media, "_verify", side_effect=replace), self.assertRaisesRegex(RuntimeError, "newer file was kept"):
+            self.fix(p)
+        self.assertEqual(langs(p), "ger/eng")
+
+
+class Names(unittest.TestCase):
+    def check(self, path, root="/data/media", **want):
+        got = media.describe(path, [root])
+        self.assertEqual({k: got[k] for k in want}, want)
+
+    def test_layouts(self):
+        self.check("/data/media/tv/Dark (2017) {tvdb-1}/Season 01/Dark - S01E02 - x.mkv",
+                   name="Dark", year=2017, kind="show", season=1, episode=2, title_path="/data/media/tv/Dark (2017) {tvdb-1}")
+        self.check("/data/media/movies/Heat (1995)/Heat (1995) Bluray-1080p.mkv", name="Heat", year=1995, kind="movie",
+                   title_path="/data/media/movies/Heat (1995)")
+        self.check("/data/media/movies/Loose.Film.2001.1080p.mkv", name="Loose Film", year=2001, kind="movie")
+        self.check("/m/Heat (1995)/Heat.mkv", root="/m", name="Heat", kind="movie")
+        self.check("/data/media/tv/Friends/Specials/Friends - S00E01.mkv", name="Friends", season=0, episode=1)
+        self.check("/data/media/movies/Heat (1995)/Featurettes/Making of.mkv", name="Heat", title_path="/data/media/movies/Heat (1995)")
+        self.check("/data/media/tv/Show.S01E01.mkv", name="Show", kind="show", season=1)
+        self.check("/data/media/movies/1917 (2019)/1917.mkv", name="1917", year=2019)
+
+    def test_language_names(self):
+        self.assertEqual([media.norm(x) for x in ("en-US", "English", "fra", "deu", "zho", None, "es-419", "xyz")],
+                         ["eng", "eng", "fre", "ger", "chi", "und", "spa", "xyz"])
+
+
+class Scanning(Case):
+    def test_dry_run_then_fix(self):
+        p = make(self.file("movies", "Heat (1995)", "Heat.mkv"), ["jpn", "eng"])
+        self.scan()
+        self.assertEqual(self.status(p), "needs_fix")
+        self.drain()
+        self.assertEqual(langs(p), "jpn/eng")
+        self.scan(dry_run=False)
+        self.drain()
+        self.assertEqual((langs(p), self.status(p)), ("eng/jpn", "ok"))
+        job = db.one("SELECT * FROM jobs")
+        self.assertEqual((job["state"], job["before"], job["after"]), ("done", "jpn/eng", "eng/jpn"))
+        self.engine.run_scan()
+        self.assertEqual(db.value("SELECT COUNT(*) FROM jobs WHERE state='queued'"), 0)
+
+    def test_hardlinked_waits(self):
+        p = make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
+        os.link(p, os.path.join(self.dir, "seed.mkv"))
+        self.scan(dry_run=False)
+        self.assertEqual(self.status(p), "hardlinked")
+        os.remove(os.path.join(self.dir, "seed.mkv"))
+        self.engine.run_scan()
+        self.drain()
+        self.assertEqual(langs(p), "eng/jpn")
+
+    def test_title_language_and_monitoring(self):
+        p = make(self.file("tv", "Anime", "Season 01", "Anime S01E01.mkv"), ["eng", "jpn"])
+        self.scan(dry_run=False)
+        self.assertEqual(self.status(p), "ok")
+        c = self.client()
+        tid = db.value("SELECT id FROM titles")
+        self.assertEqual(c.patch(f"/api/titles/{tid}", json=dict(monitored=False, languages=["jpn"])).json["queued"], 0)
+        self.assertEqual(self.status(p), "needs_fix")
+        self.assertEqual(c.patch(f"/api/titles/{tid}", json=dict(monitored=True)).json["queued"], 1)
+        self.drain()
+        self.assertEqual(langs(p), "jpn/eng")
+        self.assertEqual(c.patch(f"/api/titles/{tid}", json=dict(languages=None)).json["queued"], 1)
+
+    def test_manual_choice_survives_scans(self):
+        p = make(self.file("movies", "A", "a.mkv"), ["eng", "jpn"])
+        self.scan(dry_run=False)
+        fid = db.value("SELECT id FROM media")
+        c = self.client()
+        self.assertEqual(c.post(f"/api/files/{fid}/fix", json=dict(order=[2, 1])).status_code, 200)
+        self.drain()
+        self.engine.run_scan()
+        self.drain()
+        self.assertEqual((langs(p), self.status(p)), ("jpn/eng", "manual"))
+        c.patch(f"/api/files/{fid}", json=dict(manual=False))
+        self.drain()
+        self.assertEqual(langs(p), "eng/jpn")
+
+    def test_damaged_file_stops_retrying(self):
+        p = self.file("movies", "A", "a.mkv")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(b"not a video")
+        for _ in range(5):
+            self.scan()
+        self.assertEqual((self.status(p), db.value("SELECT tries FROM media")), ("error", 3))
+
+    def test_failing_fix_stops_retrying(self):
+        make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
+        with mock.patch.object(media, "remux", side_effect=RuntimeError("disk on fire")):
+            for _ in range(5):
+                self.scan(dry_run=False)
+                self.drain()
+        self.assertEqual(db.value("SELECT COUNT(*) FROM jobs WHERE state='failed'"), 3)
+        self.assertEqual(db.value("SELECT status FROM media"), "error")
+
+    def test_missing_files_forgotten_only_after_a_healthy_scan(self):
+        a, b = make(self.file("movies", "A", "a.mkv"), ["eng"]), make(self.file("movies", "B", "b.mkv"), ["eng"])
+        self.scan()
+        os.remove(a)
+        self.engine.run_scan()
+        self.assertIsNone(self.status(a))
+        os.rename(self.root, self.root + "-away")
+        os.makedirs(self.root)
+        self.engine.run_scan()
+        self.assertEqual(self.status(b), "single_audio")
+
+    def test_cancel_running_job(self):
+        p = make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
+        self.scan(dry_run=False)
+        self.engine.cancel_id = None
+        real = media._execute
+
+        def slow(cmd, *a):
+            self.engine.cancel(self.engine.current["id"])
+            real(["sleep", "30"], *a)
+        start = time.time()
+        with mock.patch.object(media, "_execute", side_effect=slow):
+            self.drain()
+        self.assertLess(time.time() - start, 5)
+        self.assertEqual((langs(p), db.value("SELECT state FROM jobs")), ("jpn/eng", "cancelled"))
+        self.engine.run_scan()
+        self.assertEqual(db.value("SELECT COUNT(*) FROM jobs WHERE state='queued'"), 0)
+
+    def test_restart_resumes_running_job(self):
+        p = make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
+        self.scan(dry_run=False)
+        db.run("UPDATE jobs SET state='running'")
+        open(media.tmp_path(p), "w").close()
+        self.engine.recover()
+        self.assertFalse(os.path.exists(media.tmp_path(p)))
+        self.drain()
+        self.assertEqual(langs(p), "eng/jpn")
+
+    def test_upgrade_from_old_database(self):
+        path = os.path.join(self.dir, "old.db")
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE files(path TEXT PRIMARY KEY, size INT, mtime REAL, status TEXT, detail TEXT, tries INT, checked REAL)")
+        p = make(self.file("movies", "A", "a.mkv"), ["eng", "jpn"])
+        st = os.stat(p)
+        c.execute("INSERT INTO files VALUES(?,?,?,'fixed','jpn/eng',0,123)", (p, st.st_size, st.st_mtime))
+        c.commit()
+        c.close()
+        self.assertTrue(db.init(path))
+        self.assertFalse(db.init(path))
+        self.engine.run_scan()
+        self.assertEqual(db.one("SELECT status, fixed_at FROM media"), dict(status="ok", fixed_at=123))
+
+
+class Security(Case):
+    def test_everything_needs_a_login(self):
+        c = self.client(signed_in=False)
+        for rule in web.app.url_map.iter_rules():
+            if rule.endpoint in web.PUBLIC:
+                continue
+            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1")
+            for method in rule.methods - {"HEAD", "OPTIONS"}:
+                self.assertEqual(c.open(url, method=method, json={}).status_code, 401, f"{method} {url}")
+
+    def test_setup_only_once_and_password_rules(self):
+        c = self.client(signed_in=False)
+        self.assertEqual(c.post("/api/setup", json=dict(username="cole", password="short")).status_code, 400)
+        self.client()
+        self.assertEqual(c.post("/api/setup", json=dict(username="evil", password=PASSWORD)).status_code, 409)
+        self.assertEqual(db.value("SELECT COUNT(*) FROM users"), 1)
+
+    def test_cookie_and_headers(self):
+        c = self.client(signed_in=False)
+        r = c.post("/api/setup", json=dict(username="cole", password=PASSWORD))
+        self.assertIn("HttpOnly", r.headers["Set-Cookie"])
+        self.assertIn("SameSite=Strict", r.headers["Set-Cookie"])
+        self.assertIn("script-src 'self'", r.headers["Content-Security-Policy"])
+        token = r.headers["Set-Cookie"].split("=", 1)[1].split(";")[0]
+        self.assertNotIn(token, str(db.rows("SELECT * FROM sessions")))
+        self.assertNotIn(PASSWORD, str(db.rows("SELECT * FROM users")))
+
+    def test_other_sites_cannot_post(self):
+        c = self.client()
+        c.environ_base.pop("HTTP_X_REQUESTED_WITH")
+        self.assertEqual(c.post("/api/scan", json={}).status_code, 403)
+
+    def test_login_is_throttled(self):
+        self.client()
+        c = self.client(signed_in=False)
+        codes = [c.post("/api/login", json=dict(username="cole", password="wrong wrong")).status_code for _ in range(6)]
+        self.assertEqual(codes, [401] * 5 + [429])
+        self.assertEqual(c.post("/api/login", json=dict(username="cole", password=PASSWORD)).status_code, 429)
+
+    def test_forwarded_address_needs_trusted_proxy(self):
+        env = {"REMOTE_ADDR": "10.0.0.9", "HTTP_X_FORWARDED_FOR": "6.6.6.6, 1.2.3.4", "HTTP_X_FORWARDED_PROTO": "https", "wsgi.url_scheme": "http"}
+        self.assertEqual(auth.client(env), ("10.0.0.9", False))
+        with mock.patch.object(auth, "TRUSTED", [auth.ipaddress.ip_network("10.0.0.0/24")]):
+            self.assertEqual(auth.client(env), ("1.2.3.4", True))
+
+    def test_password_change_signs_out_others(self):
+        a, b = self.client(), self.client()
+        self.assertEqual(a.post("/api/password", json=dict(current="nope", new="x" * 12)).status_code, 400)
+        self.assertEqual(a.post("/api/password", json=dict(current=PASSWORD, new="x" * 12)).status_code, 200)
+        self.assertEqual((a.get("/api/status").status_code, b.get("/api/status").status_code), (200, 401))
+
+    def test_logout(self):
+        c = self.client()
+        c.post("/api/logout")
+        self.assertEqual(c.get("/api/status").status_code, 401)
+
+    def test_secrets_never_leave(self):
+        c = self.client()
+        self.assertEqual(c.put("/api/settings", json=dict(changes=dict(plex_token="tok-secret", plex_url="http://plex:32400"))).status_code, 200)
+        self.assertNotIn("tok-secret", c.get("/api/settings").text)
+        r = c.post("/api/settings/test/plex", json=dict(url="http://evil.example", token=""))
+        self.assertEqual((r.status_code, "token" in r.json["error"]), (400, True))
+
+    def test_settings_validation(self):
+        c = self.client()
+        r = c.put("/api/settings", json=dict(changes=dict(plex_url="file:///etc/passwd", interval_minutes=0, preferred_languages=["klingon"],
+                                                         media_dirs=["/nope"], plex_path_map=["x"], dry_run="no", bogus=1)))
+        self.assertEqual((r.status_code, len(r.json["fields"])), (400, 7))
+        self.assertEqual(db.value("SELECT COUNT(*) FROM settings WHERE k NOT LIKE '\\_%' ESCAPE '\\'"), 0)
+
+    def test_static_files_stay_in_folder(self):
+        c = self.client(signed_in=False)
+        for path in ("/static/../web.py", "/static/%2e%2e/web.py", "/static/..%2fweb.py"):
+            self.assertEqual(c.get(path).status_code, 404)
+
+
+class Webhook(Case):
+    def post(self, path, url="/api/webhook", **kw):
+        return web.app.test_client().post(url, json=dict(eventType="Download", episodeFile=dict(path=path)), **kw)
+
+    def test_key_required(self):
+        key = config.api_key()
+        p = self.file("a.mkv")
+        self.assertEqual(self.post(p).status_code, 401)
+        self.assertEqual(self.post(p, f"/api/webhook?apikey={key}").json, {"checking": 1})
+        self.assertEqual(self.post(p, "/", headers={"X-Api-Key": key}).json, {"checking": 1})
+        self.assertEqual(self.post(p, auth=("sonarr", key)).json, {"checking": 1})
+        config.save(dict(webhook_require_key=False))
+        self.assertEqual(self.post(p, "/").json, {"checking": 1})
+
+    def test_paths_outside_media_ignored(self):
+        h = {"X-Api-Key": config.api_key()}
+        for p in ("/etc/a.mkv", self.root + "2/a.mkv", self.root + "/../x/a.mkv"):
+            self.assertEqual(self.post(p, headers=h).json, {"checking": 0}, p)
+
+    def test_path_map(self):
+        config.save(dict(arr_path_map=[f"/tv:{self.root}"]))
+        h = {"X-Api-Key": config.api_key()}
+        self.assertEqual(self.post("/tv/a.mkv", headers=h).json, {"checking": 1})
+        self.assertEqual(self.post("/tv2/a.mkv", headers=h).json, {"checking": 0})
+
+
+class Plex(Case):
+    def test_posters_and_refresh(self):
+        seen = []
+        jpeg = b"\xff\xd8\xff" + b"0" * 50
+
+        class Fake(BaseHTTPRequestHandler):
+            def do_GET(s):
+                seen.append((s.path, s.headers["X-Plex-Token"]))
+                out = {"MediaContainer": {}}
+                if s.path == "/library/sections":
+                    out = {"MediaContainer": {"Directory": [{"key": "1", "type": "show", "title": "TV", "Location": [{"path": "/plex/tv"}]}]}}
+                elif "/all?" in s.path:
+                    out = {"MediaContainer": {"Metadata": [{"grandparentThumb": "/library/metadata/5/thumb/1", "Media": [
+                        {"Part": [{"file": "/plex/tv/Show/Season 01/Show S01E01.mkv"}]}]}]}}
+                data = jpeg if s.path.startswith("/photo") else json.dumps(out).encode()
+                s.send_response(200)
+                s.end_headers()
+                s.wfile.write(data)
+
+            def log_message(s, *a):
+                pass
+        srv = HTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        make(self.file("tv", "Show", "Season 01", "Show S01E01.mkv"), ["jpn", "eng"])
+        self.scan(dry_run=False, plex_url=f"http://127.0.0.1:{srv.server_port}", plex_token="tok", plex_path_map=[f"{self.root}:/plex"])
+        self.assertIsNone(self.engine.plex_error)
+        r = self.client().get(f"/api/titles/{db.value('SELECT id FROM titles')}/poster")
+        self.assertEqual((r.data, r.mimetype), (jpeg, "image/jpeg"))
+        self.drain()
+        self.assertIn(("/library/sections/1/refresh?path=/plex/tv/Show/Season%2001", "tok"), seen)
+
+
+if __name__ == "__main__":
+    unittest.main()

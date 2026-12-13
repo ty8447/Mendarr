@@ -1,50 +1,99 @@
+<img src="unraid/icon.png" width="96" alt="">
+
 # plex-audiofix
 
 Plex "Original quality" downloads copy the file as-is, and the offline player plays the **first**
 audio track. This container makes your preferred-language track the first and default audio track
-(MKV via mkvmerge, MP4 via ffmpeg; lossless remux, nothing re-encoded).
+(MKV via mkvmerge, MP4 via ffmpeg; lossless remux, nothing re-encoded), with a web UI in the style of
+Sonarr and Radarr to see and control it.
 
 How it runs on its own:
 - **New imports:** Sonarr/Radarr send a webhook, and the file is fixed seconds after import.
 - **Everything else:** an hourly scan picks up new or changed files (the first run covers the whole library).
 - **Seeding torrents:** files hardlinked to qBittorrent are left alone until the torrent is removed
   (qui share limits, cleanuperr, manual), then fixed on the next scan automatically.
-- **Plex:** asked to rescan each fixed folder. Optional Discord/ntfy summary after scans that changed something.
+- **Plex:** asked to rescan each fixed folder. Optional Discord/ntfy message when the queue finishes.
+
+## Web UI
+Open `http://<UNRAID-IP>:8787`. The first visit asks you to create the one account that protects it, so do
+that right after installing.
+
+- **Library:** posters or a table, search, and filters such as Needs fixing or Errors. Open a title to see every
+  file's audio tracks in playing order.
+- **Per title:** different preferred languages (for example Japanese for one anime), or stop monitoring it.
+- **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
+- **Activity:** live progress, speed and time left for the current file, the queue, pause, cancel, and history.
+- **Settings, System, Logs:** everything from the container variables, the webhook address, health checks, disk space.
+
+Posters come from `poster.jpg` in the title's folder, or from Plex when its address and token are set.
 
 ## Install (Unraid template, recommended)
-1. Create a GitHub repo named `plex-audiofix`, push this folder to `main`. The Actions workflow builds
+1. Create a GitHub repo named `plex-audiofix`, push this folder to `main`. The Actions workflow tests and builds
    `ghcr.io/<you>/plex-audiofix:latest` (and rebuilds weekly for security updates).
 2. GitHub > your profile > Packages > plex-audiofix > Package settings > change visibility to **Public**
    (so Unraid can pull without a login).
 3. Copy `unraid/my-plex-audiofix.xml` to
    `/boot/config/plugins/dockerMan/templates-user/` on the Unraid flash drive.
-4. Docker tab > Add Container > Template: **plex-audiofix**. Fill in Plex URL/token, leave Dry run = true, Apply.
-5. Check the log (`would fix ...` lines). If it looks right, edit the container, set Dry run = false, Apply.
+4. Docker tab > Add Container > Template: **plex-audiofix**. Leave Dry run = true, Apply.
+5. Open the web UI, create your account, and look at Library > Needs fixing once the first scan is done.
+   If it looks right, press **Turn off dry run**.
 
 No GitHub? Copy the folder to `/mnt/user/appdata/plex-audiofix/src` and use `docker-compose.yml` with the
 Compose Manager plugin (or `docker compose up -d --build`).
 
+### Upgrading from the version without a web UI
+Keep your container settings and `/config` folder. The first scan re-reads every file once (read only) to learn its
+tracks. Existing Sonarr/Radarr webhooks keep working without a key; System shows a warning until you switch them to
+the address with the key and turn on **Require API key**. The container keeps running as root unless you add `PUID` and `PGID`.
+
+Unraid doesn't apply template changes to a container you already have. To add the icon and the WebUI menu entry, edit the
+container, switch to Advanced View and set:
+- Icon URL: `https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png`
+- WebUI: `http://[IP]:[PORT:8787]/`
+
 ## Connect Sonarr and Radarr
-Settings > Connect > + > **Webhook**
+In plex-audiofix, copy the address from Settings > Sonarr and Radarr. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
 - Name: `plex-audiofix`
 - Triggers: **On Import**, **On Upgrade** (On Rename optional)
-- URL: `http://<UNRAID-IP>:8787` (or `http://plex-audiofix:8787` if they share a custom Docker network)
+- URL: the copied address. If they share a custom Docker network, you can use `http://plex-audiofix:8787/api/webhook?apikey=...`
 - Method: POST > Test > Save
 
 Map `/data` the same way Sonarr/Radarr do (TRaSH layout: `/mnt/user/data` -> `/data`) and no path
-mapping is needed. If they use `/tv` or `/movies`, set `ARR_PATH_MAP=/tv:/data/media/tv,/movies:/data/media/movies`.
+mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/data/media/tv` and `/movies:/data/media/movies`.
 
-## Prove it first (optional)
+## Security
+- One account, password hashed with scrypt, sign-in attempts limited per address. Sessions are `HttpOnly`, `SameSite=Strict`
+  cookies that you can end from Settings. Changing the password signs out every other device.
+- The Plex token and notification address are never sent back to the browser.
+- The API key only opens the webhook and `GET /api/summary` (counts for dashboards such as Homepage, header `X-Api-Key`).
+- Traffic on port 8787 is plain HTTP. To reach it from outside your network, use a VPN or put it behind an HTTPS reverse
+  proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set `TRUSTED_PROXIES` to the proxy's
+  address so sign-in limits see real visitors and cookies are marked `Secure`.
+- Forgot the password? `docker exec -it plex-audiofix python3 /app/audiofix.py reset-password`
+
+## Settings
+Container variables are the starting values. Anything you save in the web UI takes priority over its variable, and Settings
+shows where the two differ. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `TRUSTED_PROXIES`, `EXTENSIONS`,
+`WEBHOOK_PORT` (0 = no web UI or webhook).
+
+## Command line (optional)
 ```bash
 docker exec plex-audiofix python3 /app/audiofix.py probe "/data/media/tv/Show/Season 01/ep.mkv"
 docker exec plex-audiofix python3 /app/audiofix.py fix   "/data/media/tv/Show/Season 01/ep.mkv"
 ```
-Then delete the download on your phone, download again, and play in airplane mode.
+To prove it works, fix one file, delete the download on your phone, download it again, and play it in airplane mode.
 
 ## Notes
-- The first real run rewrites every affected file (full read + write, parity writes). Let it run overnight.
+- The first real run rewrites every affected file (full read + write, parity writes). Let it run overnight, or pause it in Activity.
 - Needs free space equal to the file being fixed. Every remux is verified before the original is replaced.
-- Files whose preferred-language track isn't tagged (`und`) are left alone (`no_preferred` in the DB).
-- Torrents you cross-seed forever never drop their hardlink. Set `SKIP_HARDLINKED=false` to fix them
+- Files whose preferred-language track isn't tagged (`und`) are left alone and listed under Language not found. Open one to
+  pick the right track and tag it.
+- Torrents you cross-seed forever never drop their hardlink. Turn off Wait for torrents to fix them
   anyway, at the cost of the seed copy and library copy using separate disk space.
-- Changing languages, dry run or hardlink settings re-checks the whole library once. State: `/config/state.db`.
+- State: `/config/state.db`.
+
+## Tests
+```bash
+docker build -t plex-audiofix .
+docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python3 plex-audiofix -m unittest discover -s /app/tests -v
+```

@@ -1,0 +1,86 @@
+"""SQLite storage. One connection per thread, autocommit, WAL."""
+import contextlib, os, sqlite3, threading, time
+
+_local = threading.local()
+_path = None
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password TEXT NOT NULL, created REAL);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created REAL, seen REAL, ttl INTEGER, ip TEXT, agent TEXT);
+CREATE TABLE IF NOT EXISTS titles(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, year INTEGER, kind TEXT NOT NULL,
+  languages TEXT, monitored INTEGER NOT NULL DEFAULT 1, art TEXT, added REAL);
+CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title_id INTEGER REFERENCES titles(id),
+  season INTEGER, episode INTEGER, size INTEGER, mtime REAL, nlink INTEGER, duration REAL, tracks TEXT,
+  status TEXT NOT NULL DEFAULT 'new', detail TEXT, tries INTEGER NOT NULL DEFAULT 0, monitored INTEGER NOT NULL DEFAULT 1,
+  manual INTEGER NOT NULL DEFAULT 0, checked REAL, fixed_at REAL, added REAL);
+CREATE INDEX IF NOT EXISTS media_title ON media(title_id);
+CREATE INDEX IF NOT EXISTS media_status ON media(status);
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, media_id INTEGER, path TEXT NOT NULL, label TEXT, title_id INTEGER,
+  state TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, request TEXT, size INTEGER,
+  before TEXT, after TEXT, error TEXT, created REAL, started REAL, finished REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active ON jobs(media_id) WHERE state IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, finished);
+"""
+
+
+def conn():
+    c = getattr(_local, "c", None)
+    if c is None or _local.path != _path:
+        c = _local.c = sqlite3.connect(_path, timeout=30, isolation_level=None)
+        _local.path = _path
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA synchronous=NORMAL")
+    return c
+
+
+def rows(sql, *args):
+    return [dict(r) for r in conn().execute(sql, args)]
+
+
+def one(sql, *args):
+    r = conn().execute(sql, args).fetchone()
+    return dict(r) if r else None
+
+
+def value(sql, *args):
+    r = conn().execute(sql, args).fetchone()
+    return r[0] if r else None
+
+
+def run(sql, *args):
+    return conn().execute(sql, args)
+
+
+@contextlib.contextmanager
+def transaction():
+    c = conn()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield c
+        c.execute("COMMIT")
+    except BaseException:
+        c.execute("ROLLBACK")
+        raise
+
+
+def init(path):
+    """Open (or create) the database. Returns True if it was used by the pre-GUI version and has just been upgraded."""
+    global _path
+    _path = path
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    c = conn()
+    c.execute("PRAGMA journal_mode=WAL")
+    tables = {r["name"] for r in rows("SELECT name FROM sqlite_master WHERE type='table'")}
+    upgraded = "files" in tables and "media" not in tables
+    c.executescript(SCHEMA)
+    if upgraded:  # old rows have no track details, so the next scan re-reads each file; "fixed" history is kept
+        run("INSERT OR IGNORE INTO media(path, size, mtime, status, checked, fixed_at, added) "
+            "SELECT path, size, mtime, 'new', checked, CASE status WHEN 'fixed' THEN checked END, ? FROM files", time.time())
+    try:
+        os.chmod(path, 0o600)  # holds the Plex token and password hash
+    except OSError:
+        pass
+    return upgraded

@@ -1,0 +1,231 @@
+"""Everything that touches a media file: reading tracks, deciding the order, and the lossless remux."""
+import json, os, re, shutil, subprocess, tempfile, time
+
+TMP = ".audiofix-"
+
+# ISO 639-2/B code: (name, other spellings that mean the same language)
+LANGUAGES = {
+    "eng": ("English", "en"), "spa": ("Spanish", "es"), "fre": ("French", "fr fra"), "ger": ("German", "de deu"),
+    "ita": ("Italian", "it"), "por": ("Portuguese", "pt"), "jpn": ("Japanese", "ja"), "kor": ("Korean", "ko"),
+    "chi": ("Chinese", "zh zho cmn yue"), "rus": ("Russian", "ru"), "dut": ("Dutch", "nl nld"), "hin": ("Hindi", "hi"),
+    "ara": ("Arabic", "ar"), "bul": ("Bulgarian", "bg"), "cat": ("Catalan", "ca"), "cze": ("Czech", "cs ces"),
+    "dan": ("Danish", "da"), "ell": ("Greek", "el gre"), "est": ("Estonian", "et"), "per": ("Persian", "fa fas"),
+    "fin": ("Finnish", "fi"), "heb": ("Hebrew", "he iw"), "hrv": ("Croatian", "hr"), "hun": ("Hungarian", "hu"),
+    "ind": ("Indonesian", "id"), "ice": ("Icelandic", "is isl"), "lav": ("Latvian", "lv"), "lit": ("Lithuanian", "lt"),
+    "may": ("Malay", "ms msa"), "nor": ("Norwegian", "no nb nob nn nno"), "pol": ("Polish", "pl"),
+    "rum": ("Romanian", "ro ron"), "slo": ("Slovak", "sk slk"), "slv": ("Slovenian", "sl"), "srp": ("Serbian", "sr"),
+    "swe": ("Swedish", "sv"), "tam": ("Tamil", "ta"), "tel": ("Telugu", "te"), "tha": ("Thai", "th"),
+    "tgl": ("Tagalog", "tl fil"), "tur": ("Turkish", "tr"), "ukr": ("Ukrainian", "uk"), "vie": ("Vietnamese", "vi"),
+}
+ALIASES = {a: code for code, (name, other) in LANGUAGES.items() for a in (*other.split(), name.lower())}
+CODECS = {"aac": "AAC", "ac3": "AC-3", "eac3": "E-AC-3", "dts": "DTS", "truehd": "TrueHD", "flac": "FLAC", "opus": "Opus",
+          "mp3": "MP3", "alac": "ALAC", "h264": "H.264", "hevc": "HEVC", "av1": "AV1", "mov_text": "Timed text"}
+
+
+class Cancelled(Exception):
+    pass
+
+
+def norm(lang):
+    code = re.split("[-_]", (lang or "und").strip().lower())[0]
+    return ALIASES.get(code, code or "und")
+
+
+def run(cmd, ok=(0,)):
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    if r.returncode not in ok:
+        raise RuntimeError(f"{cmd[0]} failed: {(r.stderr or r.stdout).strip()[-300:]}")
+    return r.stdout
+
+
+def track(id, type, lang, default, commentary, title="", codec="", channels=0):
+    return dict(id=id, type=type, lang=norm(lang), default=bool(default), title=title or "", codec=codec or "",
+                channels=channels or 0, commentary=bool(commentary) or "comment" in (title or "").lower())
+
+
+def probe(path):
+    """-> {"tracks": [...], "duration": seconds}"""
+    if path.lower().endswith(".mkv"):
+        data = json.loads(run(["mkvmerge", "-J", path], ok=(0, 1)))
+        tracks = [track(t["id"], t["type"], p.get("language_ietf") or p.get("language"), p.get("default_track"),
+                        p.get("flag_commentary"), p.get("track_name"), t.get("codec"), p.get("audio_channels"))
+                  for t in data.get("tracks", []) for p in [t.get("properties", {})]]
+        duration = (data.get("container", {}).get("properties", {}).get("duration") or 0) / 1e9
+    else:
+        kinds = {"video": "video", "audio": "audio", "subtitle": "subtitles"}
+        data = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path]))
+        tracks = [track(s["index"], kinds.get(s.get("codec_type"), "other"), g.get("language"), d.get("default"),
+                        d.get("comment"), g.get("title"), CODECS.get(s.get("codec_name"), s.get("codec_name")), s.get("channels"))
+                  for s in data.get("streams", []) for g, d in [(s.get("tags", {}), s.get("disposition", {}))]]
+        duration = float(data.get("format", {}).get("duration") or 0)
+    if not tracks:
+        raise RuntimeError("no tracks found; the file may be damaged")
+    return {"tracks": tracks, "duration": duration}
+
+
+def audio_of(tracks):
+    return [t for t in tracks if t["type"] == "audio"]
+
+
+def langs_of(tracks):
+    return "/".join(t["lang"] for t in audio_of(tracks))
+
+
+def plan(tracks, preferred):
+    """-> (status, audio tracks in desired order or None)"""
+    audio = audio_of(tracks)
+    if not audio:
+        return "no_audio", None
+    if len(audio) < 2:
+        return "single_audio", None
+    pick = lambda commentary_ok: next((t for l in preferred for t in audio
+                                       if t["lang"] == l and (commentary_ok or not t["commentary"])), None)
+    pref = pick(False) or pick(True)
+    if not pref:
+        return "no_preferred", None
+    if audio[0] is pref and pref["default"] and not any(t["default"] for t in audio[1:]):
+        return "ok", None
+    return "needs_fix", [pref] + [t for t in audio if t is not pref]
+
+
+def tmp_path(path):
+    return os.path.join(os.path.dirname(path), TMP + os.path.basename(path))
+
+
+def _stamp(st):
+    return st.st_size, st.st_mtime_ns, st.st_ino
+
+
+def _execute(cmd, tmp, total, progress, cancelled, ok):
+    """Run the muxer, reporting how much of the output exists so far."""
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            while proc.poll() is None:
+                if cancelled():
+                    raise Cancelled()
+                try:
+                    progress(min(os.path.getsize(tmp), total))
+                except OSError:
+                    pass  # output not created yet
+                time.sleep(0.25)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if proc.returncode not in ok:
+            out.seek(0)
+            raise RuntimeError(f"{cmd[0]} failed: {out.read().decode('utf-8', 'replace').strip()[-300:]}")
+
+
+def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=lambda: False):
+    """Rewrite `path` with its audio tracks in `order` (list of track ids); the first becomes the only default.
+    `languages` optionally retags tracks ({id: code}). The original is replaced only after the copy is verified."""
+    languages = {int(k): norm(v) for k, v in (languages or {}).items()}
+    tracks, st, tmp = info["tracks"], os.stat(path), tmp_path(path)
+    by_id = {t["id"]: t for t in audio_of(tracks)}
+    if sorted(order) != sorted(by_id) or not set(languages) <= set(by_id):
+        raise RuntimeError("the audio tracks in this file changed; scan it again")
+    audio = [{**by_id[i], "lang": languages.get(i, by_id[i]["lang"])} for i in order]
+    if shutil.disk_usage(os.path.dirname(path)).free < st.st_size * 1.1:
+        raise RuntimeError("not enough free space to remux")
+
+    full = [t for t in tracks if t["type"] == "video"] + audio + [t for t in tracks if t["type"] not in ("video", "audio")]
+    if path.lower().endswith(".mkv"):
+        cmd = ["mkvmerge", "-q", "-o", tmp, "--track-order", ",".join(f"0:{t['id']}" for t in full)]
+        for i, t in enumerate(audio):
+            cmd += ["--default-track-flag", f"{t['id']}:{int(i == 0)}"]
+            if t["id"] in languages:
+                cmd += ["--language", f"{t['id']}:{t['lang']}"]
+        cmd, ok = cmd + [path], (0, 1)  # mkvmerge exit 1 = finished with warnings
+    else:
+        # Data/timecode streams can't always be copied. "-f mp4" because ffmpeg's .m4v muxer rejects HEVC and E-AC-3;
+        # "-strict unofficial" keeps Dolby Vision metadata.
+        full = [t for t in full if t["type"] != "other"]
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, *[x for t in full for x in ("-map", f"0:{t['id']}")],
+               "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-strict", "unofficial", "-movflags", "+faststart"]
+        for i, t in enumerate(audio):
+            cmd += [f"-disposition:a:{i}", "+default" if i == 0 else "-default"]
+            if t["id"] in languages:
+                cmd += [f"-metadata:s:a:{i}", f"language={t['lang']}"]
+        cmd, ok = cmd + ["-f", "mp4", tmp], (0,)
+
+    try:
+        _execute(cmd, tmp, st.st_size, progress, cancelled, ok)
+        new = probe(tmp)
+        _verify(info, full, audio, new, os.path.getsize(tmp), st.st_size)
+        if cancelled():
+            raise Cancelled()
+        if _stamp(os.stat(path)) != _stamp(st):
+            raise RuntimeError("the file was replaced while it was being remuxed; the newer file was kept")
+        os.chmod(tmp, st.st_mode & 0o7777)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except (PermissionError, AttributeError):
+            pass
+        os.replace(tmp, path)
+        return new
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _verify(old, full, audio, new, new_size, old_size):
+    def bad(why):
+        raise RuntimeError(f"verification failed ({why}); original left untouched")
+    count = lambda tracks, kind: sum(t["type"] == kind for t in tracks)
+    for kind in ("video", "audio", "subtitles"):
+        if count(full, kind) != count(new["tracks"], kind):
+            bad(f"{kind} track count differs")
+    out = audio_of(new["tracks"])
+    if [(t["lang"], t["codec"], t["channels"]) for t in out] != [(t["lang"], t["codec"], t["channels"]) for t in audio]:
+        bad("audio tracks are not in the expected order")
+    if [t["default"] for t in out] != [True] + [False] * (len(out) - 1):
+        bad("default flag is wrong")
+    if old["duration"] and abs(new["duration"] - old["duration"]) > max(2, old["duration"] * 0.01):
+        bad("duration differs")
+    if new_size < old_size * 0.9:
+        bad("output is much smaller than the original")
+
+
+# ---- turning a path into something a person recognises ----
+
+SEASON = re.compile(r"^(?:season|series|staffel|saison)[ ._-]*(\d+)\b|^s(\d{1,3})$|^(specials?)$", re.I)
+EPISODE = re.compile(r"\bs(\d{1,3})[ ._-]*e(\d{1,4})|\b(\d{1,2})x(\d{2,3})\b", re.I)
+EXTRAS = {"extras", "featurettes", "behind the scenes", "deleted scenes", "interviews", "trailers", "scenes", "shorts", "other"}
+LIBRARY = re.compile(r"(?:(?:4k|uhd|hd|kids|anime)[ _-]*)?(?:movies?|films?|tv(?:[ _-]?shows?)?|shows?|series|anime|media|videos?|library)"
+                     r"(?:[ _-]*(?:4k|uhd|hd|kids))?", re.I)
+
+
+def describe(path, roots):
+    """-> dict(title_path, name, year, kind, season, episode, label) worked out from folder and file names."""
+    roots = {os.path.normpath(r) for r in roots}
+    folder, stem = os.path.dirname(path), os.path.splitext(os.path.basename(path))[0]
+    ep, season = EPISODE.search(stem), None
+    if os.path.basename(folder).lower() in EXTRAS and folder not in roots:
+        folder = os.path.dirname(folder)
+    m = SEASON.match(os.path.basename(folder)) if folder not in roots else None
+    if m and os.path.dirname(folder) not in roots and not LIBRARY.fullmatch(os.path.basename(os.path.dirname(folder))):
+        season = int(m[1] or m[2] or 0)
+        folder = os.path.dirname(folder)
+    kind = "show" if ep or season is not None else "movie"
+    episode = None
+    if ep:
+        season = int(ep[1] or ep[3])
+        episode = int(ep[2] or ep[4])
+    loose = folder in roots or LIBRARY.fullmatch(os.path.basename(folder))
+    if loose and kind == "show" and ep:  # episodes dumped straight in the library folder: group by the name before SxxExx
+        raw = stem[:ep.start()].strip(" ._-") or os.path.basename(folder)
+        title_path = os.path.join(folder, raw)
+    elif loose:
+        raw, title_path = stem, path
+    else:
+        raw, title_path = os.path.basename(folder), folder
+    year = re.search(r"[(\[. ]((?:19|20)\d{2})(?:[)\]. ]|$)", raw)
+    name = re.sub(r"[\[{].*?[\]}]", "", raw)
+    if year and year.start() > 0:
+        name = raw[:year.start()]
+    if " " not in name.strip():
+        name = re.sub(r"[._]+", " ", name)
+    return dict(title_path=title_path, name=name.strip(" -") or raw, year=int(year[1]) if year else None, kind=kind,
+                season=season, episode=episode)
