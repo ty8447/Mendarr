@@ -17,19 +17,24 @@ log = logging.getLogger("audiofix")
 DB = os.environ.get("STATE_DB", "/config/state.db")
 
 
+def plan(tracks, path):
+    t = db.one("SELECT t.languages, t.original FROM media m JOIN titles t ON t.id=m.title_id WHERE m.path=?", path) or {}
+    return config.Rules().plan(tracks, path, t.get("languages"), t.get("original"))
+
+
 def show(path):
     tracks = media.probe(path)["tracks"]
     print(path)
     for t in tracks:
         print(f"  #{t['id']:<3}{t['type']:<10}{t['lang']:<5}{'DEFAULT' if t['default'] else '':<8}{'commentary' if t['commentary'] else ''}")
-    print("  ->", media.plan(tracks, config.get("preferred_languages"))[0])
+    print("  ->", plan(tracks, path)[0])
 
 
 def fix(path):
     if not config.allowed(path):
         raise RuntimeError("not in one of the root folders")
     info = media.probe(path)
-    status, audio = media.plan(info["tracks"], config.get("preferred_languages"))
+    status, audio = plan(info["tracks"], path)
     if status != "needs_fix":
         return print(path, "->", status)
     new = media.remux(path, info, [t["id"] for t in audio])

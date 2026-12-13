@@ -5,7 +5,7 @@ from urllib.parse import quote
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, backup, config, connections, db, media
+from . import auth, backup, config, connections, db, media, services
 from .engine import engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("audiofix")
@@ -77,6 +77,10 @@ def paged(total, size, page, items):
 
 def page_number():
     return min(max(request.args.get("page", 1, int), 1), 1_000_000)
+
+
+def page_size():
+    return min(max(request.args.get("size", 60, int), 1), 20_000)  # large when a long list that is scrolled down gets redrawn
 
 
 # ---- pages ----
@@ -198,7 +202,7 @@ JOB = "(SELECT state FROM jobs j WHERE j.media_id=m.id AND j.state IN ('queued',
 
 @app.get("/api/titles")
 def titles():
-    page, size = page_number(), min(max(request.args.get("size", 60, int), 1), 200)
+    page, size = page_number(), page_size()
     where, args = ["1"], []
     if q := request.args.get("q", "").strip():
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -207,19 +211,23 @@ def titles():
     if (kind := request.args.get("kind")) in ("movie", "show"):
         where.append("t.kind=?")
         args.append(kind)
+    # How many titles and files each filter would show, for the same search.
+    each = ", ".join(f"COUNT(DISTINCT CASE WHEN {f} THEN t.id END) t_{k}, COUNT(CASE WHEN {f} THEN 1 END) f_{k}" for k, f in {"all": "1", **FILTERS}.items())
+    found = db.one(f"SELECT {each} FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where)}", *args)
+    filters = {k: dict(titles=found[f"t_{k}"], files=found[f"f_{k}"]) for k in ("all", *FILTERS)}
     if f := FILTERS.get(request.args.get("filter", "")):
         where.append(f)
     sql = (f"FROM titles t JOIN media m ON m.title_id=t.id WHERE t.id IN (SELECT t.id FROM titles t JOIN media m ON m.title_id=t.id "
            f"WHERE {' AND '.join(where)}) GROUP BY t.id")
     total = db.value(f"SELECT COUNT(*) FROM (SELECT t.id {sql})", *args)
     found = db.rows(
-        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, t.art, COUNT(*) files, "
+        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, t.art, t.requested_by, COUNT(*) files, "
         "SUM(m.status IN ('ok','single_audio','manual')) good, SUM(m.status IN ('needs_fix','hardlinked')) todo, "
         f"SUM(m.status='error') errors, SUM(m.status='no_preferred') untagged {sql} "
         f"ORDER BY {SORTS.get(request.args.get('sort'), SORTS['name'])} LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
     for t in found:
         t["languages"] = json.loads(t["languages"] or "null")
-    return paged(total, size, page, found)
+    return jsonify(items=found, total=total, page=page, pages=max(1, -(-total // size)), filters=filters)
 
 
 def file_json(m):
@@ -241,9 +249,25 @@ def file_or_404(fid):
 def title(tid):
     t = title_or_404(tid)
     files = [file_json(m) for m in db.rows(f"SELECT m.*, {JOB} FROM media m WHERE title_id=? ORDER BY season, episode, path", tid)]
-    return jsonify({**{k: t[k] for k in ("id", "name", "year", "kind", "path", "monitored", "added", "art")},
-                    "languages": json.loads(t["languages"] or "null"), "default_languages": config.get("preferred_languages"),
+    rules = config.Rules()
+    inherited, folder = rules.inherited(t["path"])
+    return jsonify({**{k: t[k] for k in ("id", "name", "year", "kind", "path", "monitored", "added", "art", "original", "requested_by")},
+                    "languages": json.loads(t["languages"] or "null"), "default_languages": inherited, "default_from": folder,
+                    "ranking": rules.ranking(t["path"], t["languages"], t["original"]),
                     "files": files})
+
+
+@app.patch("/api/titles")
+def edit_titles():
+    """Monitor many titles, or stop doing so."""
+    data = body()
+    ids = data.get("ids")
+    if not isinstance(ids, list) or len(ids) > 20_000 or not all(type(i) is int for i in ids) or not isinstance(data.get("monitored"), bool):
+        abort(400, "Expected ids and monitored.")
+    with db.transaction():
+        for i in ids:
+            db.run("UPDATE titles SET monitored=? WHERE id=?", int(data["monitored"]), i)
+    return jsonify(queued=engine.evaluate())
 
 
 @app.patch("/api/titles/<int:tid>")
@@ -260,6 +284,14 @@ def edit_title(tid):
         db.run("UPDATE titles SET languages=? WHERE id=?", langs, tid)
     if "monitored" in data:
         db.run("UPDATE titles SET monitored=? WHERE id=?", int(data["monitored"] is True), tid)
+    if "season" in data:
+        if data["season"] is not None and type(data["season"]) is not int:
+            abort(400, "season must be a number.")
+        engine.monitor_season(tid, data["season"], data.get("season_monitored") is True)
+    if "episodes" in data:
+        if data["episodes"] not in ("all", "none", "future"):
+            abort(400, "Choose all, none or future.")
+        engine.monitor_episodes(tid, data["episodes"])
     return jsonify(queued=engine.evaluate(title=tid))
 
 
@@ -274,6 +306,15 @@ def fix_title(tid):
         except ValueError:
             pass  # already running
     return jsonify(queued=n)
+
+
+@app.post("/api/titles/<int:tid>/language")
+def tag_title(tid):
+    title_or_404(tid)
+    language = body().get("language")
+    if not isinstance(language, str) or language not in media.LANGUAGES:
+        abort(400, "Choose a language from the list.")
+    return jsonify(queued=engine.tag_unknown(tid, language))
 
 
 @app.post("/api/titles/<int:tid>/scan")
@@ -300,16 +341,18 @@ def read_image(path):
         return None
 
 
-def plex_poster(t):
+def server_poster(t):
+    """From Plex, Jellyfin or Emby, kept for a month."""
     cache = os.path.join(os.path.dirname(os.path.abspath(db._path)), "posters", f"{t['id']}-{zlib.crc32(t['art'].encode()):08x}.jpg")
     if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 30 * 86400:
         return read_image(cache)
     try:
-        image = plex(f"/photo/:/transcode?width=320&height=480&minSize=1&url={quote(t['art'], safe='')}", raw=True, timeout=10)
+        image = (plex(f"/photo/:/transcode?width=320&height=480&minSize=1&url={quote(t['art'], safe='')}", raw=True, timeout=10)
+                 if t["art"].startswith("/") else services.poster(t["art"]))
     except Exception as e:
-        log.warning("could not load the poster for %s from Plex: %s", t["name"], e)
+        log.warning("could not load the poster for %s: %s", t["name"], connections.explain(e))
         return read_image(cache)
-    if not image_type(image):
+    if not image or not image_type(image):
         return None
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     with open(cache, "wb") as f:
@@ -320,7 +363,7 @@ def plex_poster(t):
 @app.get("/api/titles/<int:tid>/poster")
 def poster(tid):
     t = title_or_404(tid)
-    image = plex_poster(t) if t["art"] and plex_ready() else None  # first, because cached posters don't wake the media disks
+    image = server_poster(t) if t["art"] and (plex_ready() or not t["art"].startswith("/")) else None  # first, because cached posters don't wake the media disks
     if not image and os.path.isdir(t["path"]):
         candidates = (os.path.join(t["path"], n) for n in ("poster.jpg", "folder.jpg", "cover.jpg"))
         image = next(filter(None, (read_image(p) for p in candidates if config.allowed(p))), None)
@@ -333,10 +376,10 @@ def poster(tid):
 def file(fid):
     m = file_or_404(fid)
     t = title_or_404(m["title_id"])
-    preferred = json.loads(t["languages"] or "null") or config.get("preferred_languages")
     f = file_json(m)
-    audio = media.plan(f["tracks"], preferred)[1]
-    f.update(title=t["name"], title_monitored=t["monitored"], preferred=preferred, proposed=[a["id"] for a in audio] if audio else None,
+    audio = config.Rules().plan(f["tracks"], m["path"], t["languages"], t["original"])[1]
+    f.update(check=engine.checks.get(fid), has_arr=any(services.TYPES[s["type"]]["group"] == "arr" for s in services.all()),
+             title=t["name"], title_monitored=t["monitored"], proposed=[a["id"] for a in audio] if audio else None,
              history=db.rows("SELECT state, source, before, after, error, finished FROM jobs WHERE media_id=? AND finished IS NOT NULL "
                              "ORDER BY id DESC LIMIT 20", fid))
     return jsonify(f)
@@ -353,15 +396,27 @@ def edit_file(fid):
     return jsonify(queued=engine.evaluate([fid]))
 
 
+def given_languages(data):
+    langs = data.get("languages") or {}
+    if not isinstance(langs, dict) or not all(k.isdecimal() and isinstance(v, str) and v in media.LANGUAGES for k, v in langs.items()):
+        abort(400, "Choose a language from the list.")
+    return langs
+
+
+@app.post("/api/files/<int:fid>/plan")
+def plan_file(fid):
+    """What order would this file get if these tracks had these languages? Changes nothing."""
+    file_or_404(fid)
+    return jsonify(order=engine.order_with(fid, given_languages(body())))
+
+
 @app.post("/api/files/<int:fid>/fix")
 def fix_file(fid):
     file_or_404(fid)
     data = body()
-    order, langs = data.get("order"), data.get("languages") or {}
+    order, langs = data.get("order"), given_languages(data)
     if order is not None and not (isinstance(order, list) and all(type(i) is int for i in order)):
         abort(400, "order must be a list of track numbers.")
-    if not isinstance(langs, dict) or not all(k.isdecimal() and v in media.LANGUAGES for k, v in langs.items()):
-        abort(400, "Choose a language from the list.")
     try:
         engine.request_fix(fid, order, langs)
     except ValueError as e:
@@ -373,6 +428,33 @@ def fix_file(fid):
 def scan_file(fid):
     engine.look(file_or_404(fid)["path"], "manual", force=True)
     return jsonify(ok=True)
+
+
+@app.post("/api/files/<int:fid>/check")
+def check_file(fid):
+    file_or_404(fid)
+    engine.check(fid)
+    return jsonify(ok=True)
+
+
+@app.post("/api/errors/check")
+def check_errors():
+    found = db.rows("SELECT id FROM media WHERE status='error' LIMIT 1000")
+    for m in found:
+        engine.check(m["id"])
+    return jsonify(checking=len(found))
+
+
+@app.post("/api/files/<int:fid>/redownload")
+def redownload(fid):
+    file_or_404(fid)
+    try:
+        return jsonify(message=f"{engine.redownload(fid)} is looking for a new copy.")
+    except ValueError as e:
+        abort(409, str(e))
+    except Exception as e:
+        log.warning("could not ask for a new copy: %s", connections.explain(e))
+        abort(502, f"Sonarr or Radarr didn't cooperate: {connections.explain(e)}.")
 
 
 # ---- activity ----
@@ -398,8 +480,8 @@ def status():
         rate = cur["done"] / max(time.time() - cur["started"], 0.1)
         cur = {**cur, "rate": rate, "eta": (cur["total"] - cur["done"]) / rate if cur["done"] > (cur["total"] or 0) * 0.01 else None}
     return jsonify(current=cur, queued=queued(), paused=bool(config.internal("paused")), scan=engine.scan,
-                   checking=engine.intake.qsize(), dry_run=config.get("dry_run"), counts=counts(),
-                   posters=db.value("SELECT COUNT(*) FROM titles WHERE art LIKE '/%'"),
+                   checking=engine.intake.qsize() + engine.to_check.qsize(), dry_run=config.get("dry_run"), counts=counts(),
+                   posters=db.value("SELECT COUNT(*) FROM titles WHERE art!=''"),
                    health=len([h for h in health() if h["level"] != "info"]))
 
 
@@ -410,7 +492,7 @@ def summary():
 
 @app.get("/api/queue")
 def queue():
-    page, size = page_number(), 50
+    page, size = page_number(), page_size()
     items = db.rows("SELECT id, media_id, title_id, label, path, source, size, before, created FROM jobs WHERE state='queued' "
                     "ORDER BY priority DESC, id LIMIT ? OFFSET ?", size, (page - 1) * size)
     return paged(queued(), size, page, items)
@@ -430,7 +512,7 @@ def pause():
 
 @app.get("/api/history")
 def history():
-    page, size = page_number(), 50
+    page, size = page_number(), page_size()
     where = "finished IS NOT NULL" + (" AND state='failed'" if request.args.get("filter") == "failed" else "")
     items = db.rows("SELECT id, media_id, title_id, label, path, state, source, size, before, after, error, started, finished "
                     f"FROM jobs WHERE {where} ORDER BY finished DESC LIMIT ? OFFSET ?", size, (page - 1) * size)
@@ -446,7 +528,8 @@ def settings():
         value, container = config.get(k), config.from_env(k)
         item = dict(variable=var, differs=k in saved and var in os.environ and saved[k] != container)
         out[k] = {**item, "set": bool(value)} if k in config.SECRET else {**item, "value": value, "container": container}
-    return jsonify(settings=out, api_key=config.api_key(), languages={k: v[0] for k, v in media.LANGUAGES.items()})
+    return jsonify(settings=out, api_key=config.api_key(), languages={k: v[0] for k, v in media.LANGUAGES.items()},
+                   original_known=bool(db.value("SELECT 1 FROM titles WHERE original IS NOT NULL")))
 
 
 @app.put("/api/settings")
@@ -468,7 +551,7 @@ def save_settings():
     if {"plex_url", "plex_token", "plex_path_map"} & {*changes, *reset}:
         engine.art_due = 0
         engine.art_now.set()
-    return jsonify(ok=True, queued=n)
+    return jsonify(ok=True, queued=n, needs_fix=counts()["needs_fix"])
 
 
 @app.post("/api/settings/test/plex")
@@ -539,6 +622,61 @@ def test_connection(cid=None):
     except Exception as e:
         abort(400, f"Sending failed: {connections.explain(e)}.")
     return jsonify(message="Sent. Check that it arrived.")
+
+
+# ---- other apps ----
+
+def service_or_404(sid):
+    return services.get(sid) or abort(404, "That service no longer exists.")
+
+
+def services_changed():
+    engine.service_due = 0
+    engine.art_now.set()
+
+
+@app.get("/api/services")
+def list_services():
+    return jsonify(items=[{**services.public(s), "error": engine.service_errors.get(s["name"])} for s in services.all()], types=services.TYPES)
+
+
+@app.post("/api/services")
+@app.put("/api/services/<int:sid>")
+def save_service(sid=None):
+    old = service_or_404(sid) if sid else None
+    try:
+        services.save(body(), sid)
+    except ValueError as e:
+        abort(400, str(e))
+    if old:
+        engine.service_errors.pop(old["name"], None)
+    log.info("service saved: %s", body().get("name"))
+    services_changed()
+    return jsonify(ok=True)
+
+
+@app.delete("/api/services/<int:sid>")
+def delete_service(sid):
+    service_or_404(sid)
+    services.delete(sid)
+    services_changed()
+    return jsonify(ok=True)
+
+
+@app.post("/api/services/test")
+@app.post("/api/services/<int:sid>/test")
+def test_service(sid=None):
+    try:
+        return jsonify(message=services.test(services.validate(body(), service_or_404(sid) if sid else None)))
+    except HTTPException:
+        raise
+    except ValueError as e:
+        why = str(e).rstrip(".")
+        abort(400, why[:1].upper() + why[1:] + ".")
+    except urllib.error.HTTPError as e:
+        abort(400, "The API key was rejected." if e.code in (401, 403) else f"That didn't work: {connections.explain(e)}.")
+    except Exception as e:
+        abort(400, f"Could not connect: {connections.explain(e)}.")
 
 
 # ---- root folders ----

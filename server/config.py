@@ -3,12 +3,23 @@ import json, os, re, secrets
 from urllib.parse import urlsplit
 
 from . import db
-from .media import LANGUAGES, norm
+from .media import LANGUAGES, norm, plan
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
+ORIGINAL = "original"  # in a ranking: the language the title was made in, as known by Sonarr or Radarr
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
 _bool = lambda s: s.strip().lower() in ("1", "true", "yes")
+
+def _by_folder(s):
+    """/data/media/anime=jpn,eng; /data/media/kids=spa"""
+    pairs = (part.partition("=") for part in s.split(";") if "=" in part)
+    return {folder.strip(): [norm_rank(x) for x in _csv(langs)] for folder, _, langs in pairs}
+
+
+def norm_rank(x):
+    return ORIGINAL if x.strip().lower() == ORIGINAL else norm(x)
+
 
 def _web_address(s):
     s = s.strip().rstrip("/")
@@ -18,7 +29,12 @@ def _web_address(s):
 # key: (container variable, default, parser for the variable)
 SETTINGS = {
     "media_dirs": ("MEDIA_DIRS", "/media", _csv),
-    "preferred_languages": ("PREFERRED_LANGUAGES", "eng", lambda s: [norm(x) for x in _csv(s)]),
+    "preferred_languages": ("PREFERRED_LANGUAGES", "eng", lambda s: [norm_rank(x) for x in _csv(s)]),
+    "folder_languages": ("FOLDER_LANGUAGES", "", _by_folder),
+    "same_language": ("SAME_LANGUAGE", "file", lambda s: s.strip().lower()),
+    "commentary_last": ("COMMENTARY_LAST", "false", _bool),
+    "untagged_language": ("UNTAGGED_LANGUAGE", "", lambda s: norm(s) if s.strip() else ""),
+    "monitor_new": ("MONITOR_NEW", "true", _bool),
     "interval_minutes": ("INTERVAL_MINUTES", "60", int),
     "min_file_age_minutes": ("MIN_FILE_AGE_MINUTES", "30", int),
     "dry_run": ("DRY_RUN", "true", _bool),
@@ -40,7 +56,7 @@ SECRET = {"plex_token"}
 BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
 NUMBERS = {"interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
            "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days")}
-CHOICES = {"log_level": ("debug", "info", "warning"), "ui_theme": ("auto", "dark", "light"), "ui_time_format": ("12h", "24h")}
+CHOICES = {"same_language": ("file", "most", "fewest"), "untagged_language": ("", *LANGUAGES), "log_level": ("debug", "info", "warning"), "ui_theme": ("auto", "dark", "light"), "ui_time_format": ("12h", "24h")}
 # Parts of the container that are never media, whatever MEDIA_DIRS or the settings page say.
 SYSTEM = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr")
 EXTENSIONS = tuple("." + x.lower().lstrip(".") for x in _csv(os.environ.get("EXTENSIONS", "mkv,mp4,m4v")))
@@ -90,17 +106,21 @@ def validate(key, val):
         return val
     if key in CHOICES:
         if val not in CHOICES[key]:
-            raise ValueError("Choose one of: " + ", ".join(CHOICES[key]) + ".")
+            raise ValueError("Choose one from the list.")
         return val
+    if key == "folder_languages":
+        if not isinstance(val, dict):
+            raise ValueError("Must be a ranking for each folder.")
+        return {os.path.normpath(folder): validate("preferred_languages", langs) for folder, langs in val.items() if langs}
     if key in ("media_dirs", "preferred_languages", "plex_path_map", "arr_path_map"):
         if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
             raise ValueError("Must be a list.")
         val = [x.strip() for x in val if x.strip()]
         if key == "preferred_languages":
-            val = list(dict.fromkeys(norm(x) for x in val))
+            val = list(dict.fromkeys(norm_rank(x) for x in val))
             if not val:
                 raise ValueError("Choose at least one language.")
-            if unknown := [x for x in val if x not in LANGUAGES]:
+            if unknown := [x for x in val if x not in LANGUAGES and x != ORIGINAL]:
                 raise ValueError(f"Unknown language: {', '.join(unknown)}.")
         elif key == "media_dirs":
             if not val:
@@ -193,3 +213,23 @@ def allowed(path):
     """The one rule for touching a file: it is in a root folder, and still is after following every symbolic link."""
     dirs = roots()
     return inside(path, dirs) and inside(os.path.realpath(path), [os.path.realpath(d) for d in dirs])
+
+
+class Rules:
+    """How to order audio tracks, read from the settings once so that thousands of files can be judged quickly."""
+    def __init__(self):
+        self.default = get("preferred_languages")
+        self.folders = sorted(get("folder_languages").items(), key=lambda f: -len(f[0]))
+        self.options = dict(same=get("same_language"), commentary_last=get("commentary_last"), untagged=get("untagged_language"))
+
+    def inherited(self, path):
+        """-> (ranking, folder it was set for or None) for titles without a ranking of their own."""
+        return next(((langs, folder) for folder, langs in self.folders if path == folder or inside(path, [folder])), (self.default, None))
+
+    def ranking(self, path, own=None, original=None):
+        """The languages that apply to a file: its title's, else its folder's, else the default, with "original" filled in."""
+        ranked = json.loads(own) if own else self.inherited(path)[0]
+        return list(dict.fromkeys(original if x == ORIGINAL else x for x in ranked if x != ORIGINAL or original))
+
+    def plan(self, tracks, path, own=None, original=None):
+        return plan(tracks, self.ranking(path, own, original), **self.options)

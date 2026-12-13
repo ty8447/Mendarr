@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created REAL, seen REAL, ttl INTEGER, ip TEXT, agent TEXT);
 CREATE TABLE IF NOT EXISTS titles(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, year INTEGER, kind TEXT NOT NULL,
-  languages TEXT, monitored INTEGER NOT NULL DEFAULT 1, art TEXT, added REAL);
+  languages TEXT, monitored INTEGER NOT NULL DEFAULT 1, art TEXT, added REAL, tmdb INTEGER, tvdb INTEGER, original TEXT, requested_by TEXT,
+  seasons_off TEXT);
 CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title_id INTEGER REFERENCES titles(id),
   season INTEGER, episode INTEGER, size INTEGER, mtime REAL, nlink INTEGER, duration REAL, tracks TEXT,
   status TEXT NOT NULL DEFAULT 'new', detail TEXT, tries INTEGER NOT NULL DEFAULT 0, monitored INTEGER NOT NULL DEFAULT 1,
@@ -19,6 +20,8 @@ CREATE INDEX IF NOT EXISTS media_title ON media(title_id);
 CREATE INDEX IF NOT EXISTS media_status ON media(status);
 CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, events TEXT NOT NULL,
   config TEXT NOT NULL, added REAL);
+CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL,
+  api_key TEXT NOT NULL, path_map TEXT NOT NULL, added REAL);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, media_id INTEGER, path TEXT NOT NULL, label TEXT, title_id INTEGER,
   state TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, request TEXT, size INTEGER,
   before TEXT, after TEXT, error TEXT, created REAL, started REAL, finished REAL);
@@ -78,6 +81,10 @@ def init(path):
     tables = {r["name"] for r in rows("SELECT name FROM sqlite_master WHERE type='table'")}
     upgraded = "files" in tables and "media" not in tables
     c.executescript(SCHEMA)
+    have = {r["name"] for r in rows("PRAGMA table_info(titles)")}
+    for column, kind in (("tmdb", "INTEGER"), ("tvdb", "INTEGER"), ("original", "TEXT"), ("requested_by", "TEXT"), ("seasons_off", "TEXT")):  # new in 2.3
+        if column not in have:
+            run(f"ALTER TABLE titles ADD COLUMN {column} {kind}")
     if upgraded:  # old rows have no track details, so the next scan re-reads each file; "fixed" history is kept
         run("INSERT OR IGNORE INTO media(path, size, mtime, status, checked, fixed_at, added) "
             "SELECT path, size, mtime, 'new', checked, CASE status WHEN 'fixed' THEN checked END, ? FROM files", time.time())

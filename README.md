@@ -27,7 +27,22 @@ that right after installing.
   Sonarr/Radarr webhook, notifications), General (sign-in, API key, log level, backups) and UI (theme, dates).
 - **System:** health, disk space, scheduled tasks you can run by hand, backups and logs.
 
-Posters come from `poster.jpg` in the title's folder, or from Plex when its address and token are set.
+Posters come from Plex, Jellyfin or Emby when connected, or from `poster.jpg` in the title's folder.
+
+### Language ranking
+Settings > Profiles holds a list you put in order by dragging. Each file's tracks are put in that order, skipping languages it
+doesn't have; everything else follows in its old order. A root folder or a single title can have its own ranking. **Original
+Language** stands for the language a title was made in, and needs Sonarr or Radarr to be connected. If a track doesn't say which
+language it is, open the file (or use **Set Language** on the title) to write the right one into it.
+
+### Monitoring
+Works like Sonarr and Radarr: a filled bookmark on a title, season or episode means it is fixed automatically. New episodes
+follow their season, and an upgraded file keeps the choice you made. **Select Titles** in the library changes many at once.
+
+### Files with errors
+Open the file and press **Check File**. It tells an empty, damaged or missing file apart from a permission or disk problem, and
+clears the error if the file works. If it is broken and Sonarr or Radarr manages it, **Download a New Copy** has them delete it,
+block that release and search again. This never happens on its own, and is refused for files that can be read.
 
 ## Install (Unraid template, recommended)
 1. Create a GitHub repo named `plex-audiofix`, push this folder to `main`. The Actions workflow tests and builds
@@ -53,7 +68,13 @@ container, switch to Advanced View and set:
 - Icon URL: `https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png`
 - WebUI: `http://[IP]:[PORT:8787]/`
 
-## Connect Sonarr and Radarr
+## Connect other apps
+Settings > Connect takes an address and API key for each:
+- **Plex, Jellyfin, Emby:** posters, and they read a file again after it was fixed.
+- **Sonarr, Radarr:** original languages, reading fixed files again, and new copies of broken files.
+- **Seerr** (also Jellyseerr and Overseerr): titles somebody requested are fixed first.
+
+## Sonarr and Radarr webhook
 In plex-audiofix, copy the address from Settings > Connect > Webhook. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
 - Name: `plex-audiofix`
 - Triggers: **On Import**, **On Upgrade** (On Rename optional)
@@ -74,8 +95,8 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
   `--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --cap-add=DAC_OVERRIDE --pids-limit=200`
 - One account, password hashed with scrypt, sign-in attempts limited per address. Sessions are `HttpOnly`, `SameSite=Strict`
   cookies that you can end from Settings. Changing the password signs out every other device.
-- The Plex token and notification secrets are never sent back to the browser, and a saved Plex token is only sent to the address
-  it was saved for. Backups do contain them.
+- Tokens, API keys and notification secrets are never sent back to the browser, and a saved one is only sent to the address it was
+  saved for. Backups do contain them.
 - The API key only opens the webhook and `GET /api/summary` (counts for dashboards such as Homepage, header `X-Api-Key`).
 - Traffic on port 8787 is plain HTTP. To reach it from outside your network, use a VPN or put it behind an HTTPS reverse
   proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set `TRUSTED_PROXIES` to the proxy's
@@ -84,7 +105,7 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
 
 ## Settings
 Container variables are the starting values. Anything you save in the web UI takes priority over its variable, and Settings
-shows where the two differ. `NOTIFY_URL` is turned into a connection under Settings > Connect once. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `TRUSTED_PROXIES`, `EXTENSIONS`,
+shows where the two differ. `NOTIFY_URL` is turned into a connection under Settings > Connect once. Ranking variables: `FOLDER_LANGUAGES` (`/data/media/anime=jpn,eng;/data/media/kids=spa`), `SAME_LANGUAGE` (file, most, fewest), `COMMENTARY_LAST`, `UNTAGGED_LANGUAGE`. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `TRUSTED_PROXIES`, `EXTENSIONS`,
 `WEBHOOK_PORT` (0 = no web UI or webhook).
 
 ## Command line (optional)
