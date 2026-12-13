@@ -1,5 +1,5 @@
 """Web UI, JSON API and the Sonarr/Radarr webhook."""
-import hmac, json, logging, os, shutil, time, urllib.error
+import hmac, json, logging, os, shutil, time, urllib.error, zlib
 from urllib.parse import quote
 
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
@@ -208,7 +208,7 @@ def titles():
            f"WHERE {' AND '.join(where)}) GROUP BY t.id")
     total = db.value(f"SELECT COUNT(*) FROM (SELECT t.id {sql})", *args)
     found = db.rows(
-        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, COUNT(*) files, "
+        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, t.art, COUNT(*) files, "
         "SUM(m.status IN ('ok','single_audio','manual')) good, SUM(m.status IN ('needs_fix','hardlinked')) todo, "
         f"SUM(m.status='error') errors, SUM(m.status='no_preferred') untagged {sql} "
         f"ORDER BY {SORTS.get(request.args.get('sort'), SORTS['name'])} LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
@@ -236,7 +236,7 @@ def file_or_404(fid):
 def title(tid):
     t = title_or_404(tid)
     files = [file_json(m) for m in db.rows(f"SELECT m.*, {JOB} FROM media m WHERE title_id=? ORDER BY season, episode, path", tid)]
-    return jsonify({**{k: t[k] for k in ("id", "name", "year", "kind", "path", "monitored", "added")},
+    return jsonify({**{k: t[k] for k in ("id", "name", "year", "kind", "path", "monitored", "added", "art")},
                     "languages": json.loads(t["languages"] or "null"), "default_languages": config.get("preferred_languages"),
                     "files": files})
 
@@ -296,7 +296,7 @@ def read_image(path):
 
 
 def plex_poster(t):
-    cache = os.path.join(os.path.dirname(os.path.abspath(db._path)), "posters", f"{t['id']}.jpg")
+    cache = os.path.join(os.path.dirname(os.path.abspath(db._path)), "posters", f"{t['id']}-{zlib.crc32(t['art'].encode()):08x}.jpg")
     if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 30 * 86400:
         return read_image(cache)
     try:
@@ -315,8 +315,9 @@ def plex_poster(t):
 @app.get("/api/titles/<int:tid>/poster")
 def poster(tid):
     t = title_or_404(tid)
-    local = [read_image(os.path.join(t["path"], n)) for n in ("poster.jpg", "folder.jpg", "cover.jpg")] if os.path.isdir(t["path"]) else []
-    image = next(filter(None, local), None) or (plex_poster(t) if t["art"] and plex_ready() else None)
+    image = plex_poster(t) if t["art"] and plex_ready() else None  # first, because cached posters don't wake the media disks
+    if not image and os.path.isdir(t["path"]):
+        image = next(filter(None, (read_image(os.path.join(t["path"], n)) for n in ("poster.jpg", "folder.jpg", "cover.jpg"))), None)
     if not image:
         abort(404, "No poster.")
     return Response(image, mimetype=image_type(image), headers={"Cache-Control": "private, max-age=86400"})
@@ -392,6 +393,7 @@ def status():
         cur = {**cur, "rate": rate, "eta": (cur["total"] - cur["done"]) / rate if cur["done"] > (cur["total"] or 0) * 0.01 else None}
     return jsonify(current=cur, queued=queued(), paused=bool(config.internal("paused")), scan=engine.scan,
                    checking=engine.intake.qsize(), dry_run=config.get("dry_run"), counts=counts(),
+                   posters=db.value("SELECT COUNT(*) FROM titles WHERE art LIKE '/%'"),
                    health=len([h for h in health() if h["level"] != "info"]))
 
 
@@ -460,6 +462,9 @@ def save_settings():
     n = engine.evaluate()
     if {"media_dirs", "min_file_age_minutes"} & {*changes, *reset}:
         engine.scan_now.set()
+    if {"plex_url", "plex_token", "plex_path_map"} & {*changes, *reset}:
+        engine.art_due = 0
+        engine.art_now.set()
     return jsonify(ok=True, queued=n)
 
 
