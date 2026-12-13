@@ -1,7 +1,7 @@
 """Finds files, decides what needs fixing, and works through the queue one remux at a time."""
-import collections, http.client, json, logging, os, queue, threading, time, urllib.parse, urllib.request
+import collections, http.client, json, logging, os, queue, shutil, threading, time, urllib.parse
 
-from . import config, db, media
+from . import backup, config, connections, db, media
 
 log = logging.getLogger("audiofix")
 MAX_TRIES = 3
@@ -21,17 +21,9 @@ class LogBuffer(logging.Handler):
 log_buffer = LogBuffer()
 
 
-def fetch(url, data=None, headers=None, timeout=30):
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("address must start with http:// or https://")
-    req = urllib.request.Request(url, data=data, headers={"User-Agent": f"plex-audiofix/{config.VERSION}", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
-
-
 def plex(path, url=None, token=None, raw=False, timeout=30):
     url, token = url or config.get("plex_url"), token or config.get("plex_token")
-    body = fetch(url + path, headers={"Accept": "*/*" if raw else "application/json", "X-Plex-Token": token}, timeout=timeout)
+    body = connections.http(url + path, headers={"Accept": "*/*" if raw else "application/json", "X-Plex-Token": token}, timeout=timeout)
     return body if raw else (json.loads(body) if body.strip().startswith(b"{") else {})
 
 
@@ -39,33 +31,41 @@ def plex_ready():
     return bool(config.get("plex_url") and config.get("plex_token"))
 
 
-def send_notification(msg, url=None):
-    url = url or config.get("notify_url")
-    if not url:
-        return
-    if "discord" in url:
-        fetch(url, json.dumps({"content": msg}).encode(), {"Content-Type": "application/json"}, 15)
-    else:
-        fetch(url, msg.encode(), timeout=15)
-
-
-def notify(msg):
-    try:
-        send_notification(msg)
-    except Exception as e:
-        log.warning("notification failed: %s", e)
+def health():
+    """Things that need the user's attention: [{level, message, fix}]."""
+    out = []
+    add = lambda level, message, fix: out.append(dict(level=level, message=message, fix=fix))
+    for tool in ("mkvmerge", "ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            add("error", f"{tool} is not installed", "Use the published container image, which includes it.")
+    for d in config.get("media_dirs"):
+        if not os.path.isdir(d):
+            add("error", f"Root folder {d} doesn't exist in the container", "Check the volume mapping, or remove the folder in Settings > Media Management.")
+        elif not os.access(d, os.W_OK):
+            add("error", f"Root folder {d} is read-only", "Map it read/write and check PUID and PGID.")
+    if engine.plex_error:
+        add("warning", f"Plex: {engine.plex_error}", "Test the connection in Settings > Connect.")
+    if not config.get("webhook_require_key"):
+        add("warning", "The Sonarr/Radarr webhook accepts requests without a key",
+            "Copy the address from Settings > Connect into Sonarr and Radarr, then turn on Require API Key.")
+    if config.get("dry_run"):
+        add("info", "Dry run is on, so nothing is fixed automatically", "Turn it off in Settings > Media Management when the library looks right.")
+    return out
 
 
 class Engine:
     def __init__(self):
         self.wake, self.scan_now, self.stop = threading.Event(), threading.Event(), threading.Event()
+        self.folders_changed = threading.Event()
         self.intake = queue.Queue()  # (path, source) to look at right away
         self.current = None          # live progress of the running remux
         self.cancel_id = None
         self.scan = dict(running=False, done=0, total=0, path=None, started=None, last=None, next=None)
         self.plex_error = None
         self.art_index, self.art_due, self.art_now = {}, 0, threading.Event()
-        self.tally = collections.Counter()
+        self.fixed_names, self.failed_names = [], []  # since the queue was last empty, for notifications
+        self.ran = {}                # task name: (started, seconds it took)
+        self.reported = None         # health problems already notified about
         self.plex_dirs = set()
         self.eval_lock = threading.RLock()
 
@@ -197,8 +197,10 @@ class Engine:
     # ---- scanning ----
 
     def run_scan(self):
+        self.folders_changed.clear()
         self.scan.update(running=True, done=0, total=0, path=None, started=time.time())
         try:
+            log.debug("scan started")
             paths, complete = [], True
             def unreadable(e):
                 nonlocal complete
@@ -216,10 +218,11 @@ class Engine:
                 if len(paths) == before:
                     complete = False  # an empty folder usually means a share that isn't mounted
                     log.warning("no media files found in %s", root)
+            paths = list(dict.fromkeys(paths))  # root folders may overlap
             self.scan["total"] = len(paths)
             for p in paths:
-                if self.stop.is_set():
-                    return
+                if self.stop.is_set() or self.folders_changed.is_set():
+                    return  # a new scan starts right away
                 self.scan.update(path=p)
                 try:
                     self.look(p)
@@ -231,7 +234,9 @@ class Engine:
             counts = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM media GROUP BY status")}
             log.info("scan done: %d files %s", len(paths), counts)
         finally:
+            self.ran["scan"] = (self.scan["started"], time.time() - self.scan["started"])
             self.scan.update(running=False, path=None, last=time.time())
+            self.report_health()
             self.art_now.set()
 
     def _remove_leftover(self, path):
@@ -287,7 +292,7 @@ class Engine:
             finish("done", media.langs_of(new["tracks"]))
             self.evaluate([m["id"]], include_errors=True)
             log.info("fixed %s [%s -> %s]", path, media.langs_of(info["tracks"]), media.langs_of(new["tracks"]))
-            self.tally["fixed"] += 1
+            self.fixed_names.append(job["label"])
             self.plex_dirs.add(os.path.dirname(path))
         except media.Cancelled:
             if self.stop.is_set():
@@ -299,7 +304,7 @@ class Engine:
             log.error("%s: %s", path, e)
             finish("failed", error=str(e)[:500])
             db.run("UPDATE media SET status='error', detail=?, tries=tries+1 WHERE id=?", str(e)[:500], job["media_id"])
-            self.tally["failed"] += 1
+            self.failed_names.append(f"{job['label']}: {str(e)[:200]}")
         finally:
             self.current = None
 
@@ -309,13 +314,26 @@ class Engine:
         if self.plex_dirs and (not job or os.path.dirname(job["path"]) not in self.plex_dirs):
             self.refresh_plex()
         if not job:
-            if self.tally and not db.value("SELECT 1 FROM jobs WHERE state='queued'"):
-                n, self.tally = self.tally, collections.Counter()
-                notify(f"plex-audiofix: fixed {n['fixed']}" + (f", {n['failed']} failed" if n["failed"] else ""))
+            if not db.value("SELECT 1 FROM jobs WHERE state='queued'"):
+                self.report_queue()
             return False
         if db.run("UPDATE jobs SET state='running', started=? WHERE id=? AND state='queued'", time.time(), job["id"]).rowcount:
             self.run_job(job)
         return True
+
+    def report_queue(self):
+        for names, event, text in ((self.fixed_names, "fixed", "Fixed"), (self.failed_names, "failed", "Could not fix")):
+            if names:
+                more = f"\nand {len(names) - 10} more" if len(names) > 10 else ""
+                connections.notify(event, f"{text} {len(names)} file{'s' if len(names) > 1 else ''}:\n" + "\n".join(names[:10]) + more)
+        self.fixed_names, self.failed_names = [], []
+
+    def report_health(self):
+        problems = {h["message"]: h["fix"] for h in health() if h["level"] != "info"}
+        if self.reported is not None or problems:
+            for message in set(problems) - (self.reported or set()):
+                connections.notify("health", f"{message}. {problems[message]}")
+        self.reported = set(problems)
 
     # ---- Plex ----
 
@@ -346,7 +364,9 @@ class Engine:
         rebuilt = time.time() > self.art_due
         if rebuilt:
             try:
+                started = time.time()
                 self.art_index, self.plex_error = self._plex_posters(), None
+                self.ran["posters"] = (started, time.time() - started)
                 self.art_due = time.time() + (3600 if missing else 86400)
             except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
                 self.art_due = time.time() + 300
@@ -428,10 +448,39 @@ class Engine:
         self.sync_art()
         self.art_now.wait(30)
 
+    def back_up(self, kind):
+        started = time.time()
+        name = backup.create(kind)
+        self.ran["backup"] = (started, time.time() - started)
+        return name
+
+    def _housekeeping(self):
+        due = backup.due()
+        if due is not None and time.time() >= due:
+            self.back_up("scheduled")
+        backup.clean()
+        self.stop.wait(600)
+
+    def tasks(self):
+        rows = [("scan", "Scan Library", config.get("interval_minutes") * 60, self.scan["next"], self.scan["running"]),
+                ("posters", "Refresh Plex Posters", None, self.art_due if plex_ready() and self.art_due else None, False),
+                ("backup", "Backup", config.get("backup_interval_days") * 86400, backup.due(), False)]
+        return [dict(id=i, name=n, interval=every, next=due, running=busy, last=self.ran.get(i, (None, None))[0], took=self.ran.get(i, (None, None))[1])
+                for i, n, every, due, busy in rows]
+
+    def run_task(self, name):
+        if name == "scan" and not self.scan["running"]:
+            self.scan_now.set()
+        elif name == "posters":
+            self.art_due = 0
+            self.art_now.set()
+        elif name == "backup":
+            self.back_up("manual")
+
     def start(self):
         self.recover()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker, self._posters):
+        for body in (self._scanner, self._intake, self._worker, self._posters, self._housekeeping):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 

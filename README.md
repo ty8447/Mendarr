@@ -12,7 +12,7 @@ How it runs on its own:
 - **Everything else:** an hourly scan picks up new or changed files (the first run covers the whole library).
 - **Seeding torrents:** files hardlinked to qBittorrent are left alone until the torrent is removed
   (qui share limits, cleanuperr, manual), then fixed on the next scan automatically.
-- **Plex:** asked to rescan each fixed folder. Optional Discord/ntfy message when the queue finishes.
+- **Plex:** asked to rescan each fixed folder. Optional Discord, Telegram, ntfy or webhook notifications.
 
 ## Web UI
 Open `http://<UNRAID-IP>:8787`. The first visit asks you to create the one account that protects it, so do
@@ -23,7 +23,9 @@ that right after installing.
 - **Per title:** different preferred languages (for example Japanese for one anime), or stop monitoring it.
 - **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
 - **Activity:** live progress, speed and time left for the current file, the queue, pause, cancel, and history.
-- **Settings, System, Logs:** everything from the container variables, the webhook address, health checks, disk space.
+- **Settings:** laid out like Sonarr: Media Management (root folders, dry run), Profiles (languages), Connect (Plex, the
+  Sonarr/Radarr webhook, notifications), General (sign-in, API key, log level, backups) and UI (theme, dates).
+- **System:** health, disk space, scheduled tasks you can run by hand, backups and logs.
 
 Posters come from `poster.jpg` in the title's folder, or from Plex when its address and token are set.
 
@@ -52,7 +54,7 @@ container, switch to Advanced View and set:
 - WebUI: `http://[IP]:[PORT:8787]/`
 
 ## Connect Sonarr and Radarr
-In plex-audiofix, copy the address from Settings > Sonarr and Radarr. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
+In plex-audiofix, copy the address from Settings > Connect > Webhook. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
 - Name: `plex-audiofix`
 - Triggers: **On Import**, **On Upgrade** (On Rename optional)
 - URL: the copied address. If they share a custom Docker network, you can use `http://plex-audiofix:8787/api/webhook?apikey=...`
@@ -64,7 +66,7 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
 ## Security
 - One account, password hashed with scrypt, sign-in attempts limited per address. Sessions are `HttpOnly`, `SameSite=Strict`
   cookies that you can end from Settings. Changing the password signs out every other device.
-- The Plex token and notification address are never sent back to the browser.
+- The Plex token and notification secrets are never sent back to the browser.
 - The API key only opens the webhook and `GET /api/summary` (counts for dashboards such as Homepage, header `X-Api-Key`).
 - Traffic on port 8787 is plain HTTP. To reach it from outside your network, use a VPN or put it behind an HTTPS reverse
   proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set `TRUSTED_PROXIES` to the proxy's
@@ -73,7 +75,7 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
 
 ## Settings
 Container variables are the starting values. Anything you save in the web UI takes priority over its variable, and Settings
-shows where the two differ. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `TRUSTED_PROXIES`, `EXTENSIONS`,
+shows where the two differ. `NOTIFY_URL` is turned into a connection under Settings > Connect once. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `TRUSTED_PROXIES`, `EXTENSIONS`,
 `WEBHOOK_PORT` (0 = no web UI or webhook).
 
 ## Command line (optional)
@@ -90,7 +92,8 @@ To prove it works, fix one file, delete the download on your phone, download it 
   pick the right track and tag it.
 - Torrents you cross-seed forever never drop their hardlink. Turn off Wait for torrents to fix them
   anyway, at the cost of the seed copy and library copy using separate disk space.
-- State: `/config/state.db`.
+- State: `/config/state.db`. Automatic backups go to `/config/backups` weekly and are kept for 28 days (Settings > General).
+  To restore one: stop the container, delete `state.db`, `state.db-wal` and `state.db-shm`, unzip the backup there, start it again.
 
 ## Tests
 ```bash

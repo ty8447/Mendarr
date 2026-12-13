@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from . import db
 from .media import LANGUAGES, norm
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
 _bool = lambda s: s.strip().lower() in ("1", "true", "yes")
@@ -27,10 +27,20 @@ SETTINGS = {
     "plex_token": ("PLEX_TOKEN", "", str.strip),
     "plex_path_map": ("PLEX_PATH_MAP", "", _csv),
     "arr_path_map": ("ARR_PATH_MAP", "", _csv),
-    "notify_url": ("NOTIFY_URL", "", str.strip),
     "webhook_require_key": ("WEBHOOK_REQUIRE_KEY", "true", _bool),
+    "log_level": ("LOG_LEVEL", "info", lambda s: s.strip().lower()),
+    "backup_interval_days": ("BACKUP_INTERVAL_DAYS", "7", int),
+    "backup_retention_days": ("BACKUP_RETENTION_DAYS", "28", int),
+    "ui_theme": ("UI_THEME", "auto", lambda s: s.strip().lower()),
+    "ui_time_format": ("UI_TIME_FORMAT", "12h", lambda s: s.strip().lower()),
+    "ui_relative_dates": ("UI_RELATIVE_DATES", "true", _bool),
+    "ui_color_impaired": ("UI_COLOR_IMPAIRED", "false", _bool),
 }
-SECRET = {"plex_token", "notify_url"}
+SECRET = {"plex_token"}
+BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
+NUMBERS = {"interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
+           "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days")}
+CHOICES = {"log_level": ("debug", "info", "warning"), "ui_theme": ("auto", "dark", "light"), "ui_time_format": ("12h", "24h")}
 EXTENSIONS = tuple("." + x.lower().lstrip(".") for x in _csv(os.environ.get("EXTENSIONS", "mkv,mp4,m4v")))
 
 
@@ -67,15 +77,18 @@ def api_key(rotate=False):
 
 def validate(key, val):
     """Return the cleaned value or raise ValueError with a message meant for the settings page."""
-    default = from_env(key) if key in ("dry_run", "skip_hardlinked", "webhook_require_key") else None
-    if isinstance(default, bool):
+    if key in BOOLEANS:
         if not isinstance(val, bool):
             raise ValueError("Must be on or off.")
         return val
-    if key in ("interval_minutes", "min_file_age_minutes"):
-        low = 1 if key == "interval_minutes" else 0
-        if not isinstance(val, int) or isinstance(val, bool) or not low <= val <= 10080:
-            raise ValueError(f"Enter a whole number of minutes from {low} to 10080.")
+    if key in NUMBERS:
+        low, high, unit = NUMBERS[key]
+        if not isinstance(val, int) or isinstance(val, bool) or not low <= val <= high:
+            raise ValueError(f"Enter a whole number of {unit} from {low} to {high}.")
+        return val
+    if key in CHOICES:
+        if val not in CHOICES[key]:
+            raise ValueError("Choose one of: " + ", ".join(CHOICES[key]) + ".")
         return val
     if key in ("media_dirs", "preferred_languages", "plex_path_map", "arr_path_map"):
         if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
@@ -93,7 +106,7 @@ def validate(key, val):
             for p in val:
                 if not os.path.isabs(p) or not os.path.isdir(p):
                     raise ValueError(f"{p} is not a folder inside the container.")
-            val = [os.path.normpath(p) for p in val]
+            val = list(dict.fromkeys(os.path.normpath(p) for p in val))
         elif bad := [p for p in val if not re.fullmatch(r"/[^:]*:/.*", p)]:
             raise ValueError(f"{bad[0]} should look like /from/path:/to/path.")
         return val
@@ -102,7 +115,7 @@ def validate(key, val):
     val = val.strip()
     if key == "plex_url":
         val = _web_address(val)
-    if key in ("plex_url", "notify_url") and val:
+    if key == "plex_url" and val:
         u = urlsplit(val)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError("Enter a full address starting with http:// or https://.")

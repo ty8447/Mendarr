@@ -11,7 +11,7 @@ Usage:
 """
 import getpass, logging, os, signal, sys, time
 
-from server import config, db, media
+from server import config, connections, db, media
 
 log = logging.getLogger("audiofix")
 DB = os.environ.get("STATE_DB", "/config/state.db")
@@ -68,6 +68,8 @@ def main():
 
     from server.engine import engine, log_buffer
     log.addHandler(log_buffer)
+    log.setLevel(config.get("log_level").upper() if config.get("log_level") in config.CHOICES["log_level"] else "INFO")
+    connections.import_notify_url()
     log.info("plex-audiofix %s | watching %s | preferred=%s | dry_run=%s", config.VERSION, config.get("media_dirs"),
              config.get("preferred_languages"), config.get("dry_run"))
 
