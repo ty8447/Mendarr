@@ -64,6 +64,7 @@ class Engine:
         self.cancel_id = None
         self.scan = dict(running=False, done=0, total=0, path=None, started=None, last=None, next=None)
         self.plex_error = None
+        self.art_index, self.art_due, self.art_now = {}, 0, threading.Event()
         self.tally = collections.Counter()
         self.plex_dirs = set()
         self.eval_lock = threading.RLock()
@@ -231,7 +232,7 @@ class Engine:
             log.info("scan done: %d files %s", len(paths), counts)
         finally:
             self.scan.update(running=False, path=None, last=time.time())
-        self.sync_art()
+            self.art_now.set()
 
     def _remove_leftover(self, path):
         cur = self.current
@@ -333,41 +334,53 @@ class Engine:
             self.plex_error = str(e)
             log.warning("Plex refresh failed: %s", e)
 
-    def sync_art(self, again=False):
-        """Match titles to Plex posters by file path. NULL = not looked up yet, '' = Plex had nothing (retried daily)."""
+    def sync_art(self):
+        """Give titles their Plex posters, matched by file path. The list of posters is kept in memory and read again
+        hourly while titles are missing one, otherwise daily, so this is cheap to call often."""
         if not plex_ready():
             return
-        if again or time.time() - config.internal("art_sync", 0) > 86400:
-            db.run("UPDATE titles SET art=NULL WHERE art=''")
-            config.set_internal("art_sync", time.time())
-        missing = {r["path"]: r["id"] for r in db.rows(
-            "SELECT m.path, t.id FROM titles t JOIN media m ON m.title_id=t.id WHERE t.art IS NULL")}
-        if not missing:
-            return
-        todo, mapping = set(missing.values()), [":".join(reversed(p.split(":", 1))) for p in config.get("plex_path_map")]
-        try:
-            for s in plex("/library/sections")["MediaContainer"].get("Directory", []):
-                kind = {"movie": 1, "show": 4}.get(s.get("type"))
-                start = 0
-                while kind and todo:
-                    page = plex(f"/library/sections/{s['key']}/all?type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size=500",
-                                timeout=120)["MediaContainer"].get("Metadata", [])
-                    for item in page:
-                        thumb = item.get("grandparentThumb") or item.get("thumb") or ""
+        wanted = "SELECT m.path, t.id, t.art FROM titles t JOIN media m ON m.title_id=t.id"
+        missing = db.rows(wanted + " WHERE COALESCE(t.art, '')=''")
+        rebuilt = time.time() > self.art_due
+        if rebuilt:
+            try:
+                self.art_index, self.plex_error = self._plex_posters(), None
+                self.art_due = time.time() + (3600 if missing else 86400)
+            except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
+                self.art_due = time.time() + 300
+                if str(e) != self.plex_error:
+                    log.warning("could not load posters from Plex: %s", e)
+                self.plex_error = str(e)
+                return
+        found = {}
+        for r in db.rows(wanted) if rebuilt else missing:
+            art = self.art_index.get(r["path"])
+            if art and art != r["art"]:
+                found[r["id"]] = art
+        if found:
+            with db.transaction():
+                for tid, art in found.items():
+                    db.run("UPDATE titles SET art=? WHERE id=?", art, tid)
+            log.info("found %d posters in Plex", len(found))
+
+    @staticmethod
+    def _plex_posters():
+        """-> {media file path in this container: poster path in Plex}"""
+        index, mapping = {}, [":".join(reversed(p.split(":", 1))) for p in config.get("plex_path_map")]
+        for s in plex("/library/sections")["MediaContainer"].get("Directory", []):
+            kind, start = {"movie": 1, "show": 4}.get(s.get("type")), 0
+            while kind:
+                page = plex(f"/library/sections/{s['key']}/all?type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size=500",
+                            timeout=120)["MediaContainer"].get("Metadata", [])
+                for item in page:
+                    thumb = item.get("grandparentThumb") or item.get("thumb") or ""
+                    if thumb.startswith("/library/"):
                         for part in (p for m in item.get("Media", []) for p in m.get("Part", [])):
-                            tid = missing.get(config.remap(part.get("file", ""), mapping))
-                            if tid in todo and thumb.startswith("/library/"):
-                                db.run("UPDATE titles SET art=? WHERE id=?", thumb, tid)
-                                todo.discard(tid)
-                    start += 500
-                    if len(page) < 500:
-                        break
-            for tid in todo:
-                db.run("UPDATE titles SET art='' WHERE id=?", tid)
-            self.plex_error = None
-        except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
-            self.plex_error = str(e)
-            log.warning("could not load posters from Plex: %s", e)
+                            index[config.remap(part.get("file", ""), mapping)] = thumb
+                start += 500
+                if len(page) < 500:
+                    break
+        return index
 
     # ---- threads ----
 
@@ -408,10 +421,15 @@ class Engine:
         if not self.work_one():
             self.wake.wait(5)
 
+    def _posters(self):  # its own thread, so posters appear while a long scan is still running
+        self.art_now.clear()
+        self.sync_art()
+        self.art_now.wait(30)
+
     def start(self):
         self.recover()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker):
+        for body in (self._scanner, self._intake, self._worker, self._posters):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 
