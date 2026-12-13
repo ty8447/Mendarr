@@ -263,7 +263,7 @@ async function poll() {
       status = await api("status");
       showNow();
       view?.onStatus?.(status);
-      const s = JSON.stringify([status.counts, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0]);
+      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0]);
       // Redraw lists when something changed, but never under an open dialog.
       if (signature && s !== signature && view?.live && !document.querySelector("dialog")) render(true);
       if (!document.querySelector("dialog")) signature = s;
@@ -290,11 +290,13 @@ function showNow() {
 
 const FILTERS = [["", "All"], ["needs_fix", "Needs fixing"], ["hardlinked", "Waiting for torrent"], ["no_preferred", "Language not found"], ["error", "Errors"], ["fixed", "Fixed"], ["manual", "Set by you"], ["unmonitored", "Not monitored"]];
 
-function poster(t, withImage = true) {
+const noPoster = new Set(); // addresses that had no image, so redraws during a scan don't ask again
+function poster(t) {
   const art = h("div", { class: "art" }, h("span", {}, t.name));
-  if (withImage) {
-    const img = h("img", { alt: "", loading: "lazy", onerror: () => img.remove() });
-    img.src = `api/titles/${t.id}/poster`;
+  const src = `api/titles/${t.id}/poster?v=${encodeURIComponent(t.art || "")}`; // changes when Plex finds or replaces the poster
+  if (!noPoster.has(src)) {
+    const img = h("img", { alt: "", loading: "lazy", onerror: () => { noPoster.add(src); img.remove(); } });
+    img.src = src;
     art.append(img);
   }
   return art;

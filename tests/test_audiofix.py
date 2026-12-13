@@ -407,11 +407,24 @@ class Plex(Case):
         self.addCleanup(srv.shutdown)
         make(self.file("tv", "Show", "Season 01", "Show S01E01.mkv"), ["jpn", "eng"])
         self.scan(dry_run=False, plex_url=f"http://127.0.0.1:{srv.server_port}", plex_token="tok", plex_path_map=[f"{self.root}:/plex"])
+        self.engine.sync_art()
         self.assertIsNone(self.engine.plex_error)
+        lookups = len(seen)
+        self.engine.sync_art()
+        self.assertEqual(len(seen), lookups)  # nothing missing, so Plex isn't asked again
         r = self.client().get(f"/api/titles/{db.value('SELECT id FROM titles')}/poster")
         self.assertEqual((r.data, r.mimetype), (jpeg, "image/jpeg"))
         self.drain()
         self.assertIn(("/library/sections/1/refresh?path=/plex/tv/Show/Season%2001", "tok"), seen)
+
+
+class PlexAddress(Case):
+    def test_http_is_optional(self):
+        with mock.patch.dict(os.environ, PLEX_URL="192.168.1.10:32400/"):
+            self.assertEqual(config.get("plex_url"), "http://192.168.1.10:32400")
+        self.assertEqual(config.save(dict(plex_url="plex:32400")), {})
+        self.assertEqual(config.get("plex_url"), "http://plex:32400")
+        self.assertIn("plex_url", config.save(dict(plex_url="file:///etc/passwd")))
 
 
 if __name__ == "__main__":
