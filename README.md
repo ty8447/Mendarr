@@ -1,3 +1,5 @@
+<img src="unraid/icon.png" width="96" alt="">
+
 # plex-audiofix
 
 Plex "Original quality" downloads copy the file as-is, and the offline player plays the **first**
@@ -43,6 +45,11 @@ Compose Manager plugin (or `docker compose up -d --build`).
 Keep your container settings and `/config` folder. The first scan re-reads every file once (read only) to learn its
 tracks. Existing Sonarr/Radarr webhooks keep working without a key; System shows a warning until you switch them to
 the address with the key and turn on **Require API key**. The container keeps running as root unless you add `PUID` and `PGID`.
+
+Unraid doesn't apply template changes to a container you already have. To add the icon and the WebUI menu entry, edit the
+container, switch to Advanced View and set:
+- Icon URL: `https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png`
+- WebUI: `http://[IP]:[PORT:8787]/`
 
 ## Connect Sonarr and Radarr
 In plex-audiofix, copy the address from Settings > Sonarr and Radarr. Then in Sonarr/Radarr: Settings > Connect > + > **Webhook**
