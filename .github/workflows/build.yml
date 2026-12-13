@@ -9,18 +9,22 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
       - run: echo "IMG=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - run: docker build --pull -t "$IMG:latest" .
       - name: Test with the image's own ffmpeg and mkvmerge
         run: docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python3 "$IMG:latest" -m unittest discover -s /app/tests -v
       - name: Start it the way Unraid does
         run: |
-          docker run -d --name smoke -e PUID=99 -e PGID=100 -e MEDIA_DIRS=/tmp "$IMG:latest"
-          for i in $(seq 20); do docker exec smoke wget -qO- http://127.0.0.1:8787/api/ping && exit 0; sleep 1; done
-          docker logs smoke; exit 1
+          docker run -d --name smoke --read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --cap-add=DAC_OVERRIDE --pids-limit=200 -e MEDIA_DIRS=/tmp "$IMG:latest"
+          for i in $(seq 20); do docker exec smoke wget -qO- http://127.0.0.1:8787/api/ping && break; sleep 1; done
+          docker logs smoke
+          docker exec smoke wget -qO- http://127.0.0.1:8787/api/ping
+          test "$(docker exec smoke stat -c %u:%g /proc/1)" = 99:100
+          docker exec smoke grep -q 'CapEff:.*0000000000000000' /proc/1/status
       - if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       - if: github.event_name != 'pull_request'
         run: docker push "$IMG:latest"

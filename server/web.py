@@ -38,7 +38,8 @@ def guard():
 @app.after_request
 def harden(r):
     r.headers.update({"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
-                      "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin"})
+                      "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Opener-Policy": "same-origin",
+                      "Permissions-Policy": "camera=(), geolocation=(), microphone=()"})
     r.headers.setdefault("Cache-Control", "no-store")
     return r
 
@@ -280,7 +281,7 @@ def scan_title(tid):
     title_or_404(tid)
     paths = db.rows("SELECT path FROM media WHERE title_id=?", tid)
     for m in paths:
-        engine.intake.put((m["path"], "manual"))
+        engine.submit(m["path"], "manual")
     return jsonify(checking=len(paths))
 
 
@@ -290,7 +291,7 @@ def image_type(data):
 
 def read_image(path):
     try:
-        if os.path.getsize(path) > 10 * 1024 * 1024:
+        if not os.path.isfile(path) or os.path.getsize(path) > 10 * 1024 * 1024:
             return None
         with open(path, "rb") as f:
             data = f.read()
@@ -321,7 +322,8 @@ def poster(tid):
     t = title_or_404(tid)
     image = plex_poster(t) if t["art"] and plex_ready() else None  # first, because cached posters don't wake the media disks
     if not image and os.path.isdir(t["path"]):
-        image = next(filter(None, (read_image(os.path.join(t["path"], n)) for n in ("poster.jpg", "folder.jpg", "cover.jpg"))), None)
+        candidates = (os.path.join(t["path"], n) for n in ("poster.jpg", "folder.jpg", "cover.jpg"))
+        image = next(filter(None, (read_image(p) for p in candidates if config.allowed(p))), None)
     if not image:
         abort(404, "No poster.")
     return Response(image, mimetype=image_type(image), headers={"Cache-Control": "private, max-age=86400"})
@@ -457,11 +459,12 @@ def save_settings():
         return jsonify(error="Some settings need another look.", fields=errors), 400
     log.info("settings changed: %s", ", ".join([*changes, *(f"{k} (back to container value)" for k in reset)]) or "nothing")
     logging.getLogger("audiofix").setLevel(config.get("log_level").upper())
+    if "media_dirs" in {*changes, *reset}:
+        engine.folders_changed.set()  # before scan_now, so the scan that is running stops and a new one follows
+        engine.enforce_folders()
     n = engine.evaluate()
     if {"media_dirs", "min_file_age_minutes"} & {*changes, *reset}:
         engine.scan_now.set()
-    if "media_dirs" in {*changes, *reset}:
-        engine.folders_changed.set()
     if {"plex_url", "plex_token", "plex_path_map"} & {*changes, *reset}:
         engine.art_due = 0
         engine.art_now.set()
@@ -482,7 +485,7 @@ def test_plex():
         found = plex("/library/sections", url, token, timeout=10)
         names = [s.get("title", "?") for s in found["MediaContainer"].get("Directory", [])]
     except urllib.error.HTTPError as e:
-        abort(400, "Plex rejected the token." if e.code == 401 else f"Plex answered with error {e.code}.")
+        abort(400, "Plex rejected the token." if e.code == 401 else f"Plex: {connections.explain(e)}.")
     except (KeyError, TypeError, json.JSONDecodeError):
         abort(400, "Something answered, but it doesn't look like Plex.")
     except ValueError as e:
@@ -556,13 +559,15 @@ def root_folders():
 
 @app.get("/api/folders")
 def folders():
-    """Folder names only, for the folder picker."""
+    """Folder names only, for the folder picker. The container's own folders are left out."""
     path = os.path.normpath(request.args.get("path") or "/")
     if not os.path.isabs(path):
         abort(400, "Enter a full path starting with /.")
+    if os.path.realpath(path) != "/" and config.system_folder(path):
+        abort(400, f"{path} belongs to the container itself and can't hold media.")
     try:
         with os.scandir(path) as it:
-            names = sorted((e.name for e in it if e.is_dir() and not e.name.startswith(".")), key=str.lower)
+            names = sorted((e.name for e in it if e.is_dir() and not e.name.startswith(".") and not config.system_folder(e.path)), key=str.lower)
     except OSError as e:
         abort(400, f"Can't open {path}: {e.strerror}.")
     return jsonify(path=path, parent=os.path.dirname(path) if path != "/" else None, folders=names[:2000])
@@ -639,11 +644,11 @@ def webhook():
         log.warning("webhook from %s rejected: missing or wrong API key", g.ip)
         abort(401, "Missing or wrong API key. Copy the webhook address from plex-audiofix > Settings > Connect.")
     data = request.get_json(force=True, silent=True)
-    roots, mapping = config.get("media_dirs"), config.get("arr_path_map")
+    roots, mapping = config.roots(), config.get("arr_path_map")
     paths = [os.path.normpath(p) for p in (config.remap(p, mapping) for p in find_paths(data)) if config.inside(p, roots)]
     for p in dict.fromkeys(paths):
-        engine.intake.put((p, "webhook"))
-    log.info("webhook %r: checking %s", str(data.get("eventType"))[:40] if isinstance(data, dict) else None, paths or "nothing")
+        engine.submit(p, "webhook")
+    log.info("webhook %r: checking %s", str(data.get("eventType"))[:40] if isinstance(data, dict) else None, paths[:20] or "nothing")
     return jsonify(checking=len(paths))
 
 
