@@ -16,9 +16,9 @@ jobs:
         run: docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python3 "$IMG:latest" -m unittest discover -s /app/tests -v
       - name: Start it the way Unraid does
         run: |
-          docker run -d --name t -e PUID=99 -e PGID=100 -e MEDIA_DIRS=/tmp "$IMG:latest"
-          for i in $(seq 20); do docker exec t wget -qO- http://127.0.0.1:8787/api/ping && exit 0; sleep 1; done
-          docker logs t; exit 1
+          docker run -d --name smoke -e PUID=99 -e PGID=100 -e MEDIA_DIRS=/tmp "$IMG:latest"
+          for i in $(seq 20); do docker exec smoke wget -qO- http://127.0.0.1:8787/api/ping && exit 0; sleep 1; done
+          docker logs smoke; exit 1
       - if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
