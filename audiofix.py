@@ -26,6 +26,8 @@ def show(path):
 
 
 def fix(path):
+    if not config.allowed(path):
+        raise RuntimeError("not in one of the root folders")
     info = media.probe(path)
     status, audio = media.plan(info["tracks"], config.get("preferred_languages"))
     if status != "needs_fix":
@@ -80,6 +82,7 @@ def main():
 
     if args == ["--once"]:
         engine.recover()
+        engine.enforce_folders()
         engine.run_scan()
         while engine.work_one():
             pass
@@ -94,7 +97,8 @@ def main():
         from server.web import app
         log.info("web UI on port %s", port)
         # Forwarded headers are checked against TRUSTED_PROXIES in server/auth.py
-        serve(app, host=os.environ.get("BIND_ADDRESS", "0.0.0.0"), port=port, threads=8, ident=None, clear_untrusted_proxy_headers=False)
+        serve(app, host=os.environ.get("BIND_ADDRESS", "0.0.0.0"), port=port, threads=8, ident=None,
+              max_request_body_size=4 * 1024 * 1024, clear_untrusted_proxy_headers=False)
     finally:
         engine.stop.set()
         while engine.current:  # let an interrupted remux delete its temporary file

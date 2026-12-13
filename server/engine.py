@@ -1,5 +1,5 @@
 """Finds files, decides what needs fixing, and works through the queue one remux at a time."""
-import collections, http.client, json, logging, os, queue, shutil, threading, time, urllib.parse
+import collections, glob, http.client, json, logging, os, queue, shutil, stat, threading, time, urllib.parse
 
 from . import backup, config, connections, db, media
 
@@ -16,6 +16,12 @@ class LogBuffer(logging.Handler):
 
     def emit(self, r):
         self.lines.append(dict(time=r.created, level=r.levelname.lower(), message=r.getMessage()))
+
+    def forget(self, paths):
+        with self.lock:
+            keep = [l for l in self.lines if not any(p in l["message"] for p in paths)]
+            self.lines.clear()
+            self.lines.extend(keep)
 
 
 log_buffer = LogBuffer()
@@ -38,8 +44,12 @@ def health():
     for tool in ("mkvmerge", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             add("error", f"{tool} is not installed", "Use the published container image, which includes it.")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        add("info", "The app runs as root", "Remove PUID=0 from the container, or set PUID and PGID to the owner of your media.")
     for d in config.get("media_dirs"):
-        if not os.path.isdir(d):
+        if config.system_folder(d):
+            add("error", f"Root folder {d} belongs to the container itself and is ignored", "Choose the folder that holds your media in Settings > Media Management.")
+        elif not os.path.isdir(d):
             add("error", f"Root folder {d} doesn't exist in the container", "Check the volume mapping, or remove the folder in Settings > Media Management.")
         elif not os.access(d, os.W_OK):
             add("error", f"Root folder {d} is read-only", "Map it read/write and check PUID and PGID.")
@@ -57,7 +67,8 @@ class Engine:
     def __init__(self):
         self.wake, self.scan_now, self.stop = threading.Event(), threading.Event(), threading.Event()
         self.folders_changed = threading.Event()
-        self.intake = queue.Queue()  # (path, source) to look at right away
+        self.intake = queue.Queue(maxsize=20000)  # (path, source) to look at right away
+        self.pending, self.pending_lock = set(), threading.Lock()
         self.current = None          # live progress of the running remux
         self.cancel_id = None
         self.scan = dict(running=False, done=0, total=0, path=None, started=None, last=None, next=None)
@@ -71,11 +82,53 @@ class Engine:
 
     # ---- looking at files ----
 
+    def submit(self, path, source):
+        """Look at a file soon. Repeats of a waiting request are dropped, so requests can't pile up."""
+        with self.pending_lock:
+            if (path, source) in self.pending:
+                return
+            try:
+                self.intake.put_nowait((path, source))
+                self.pending.add((path, source))
+            except queue.Full:
+                log.warning("too many files are waiting to be checked; the next scan will pick up the rest")
+
+    def _drop(self, media_ids):
+        """Forget files, inside a transaction. A fix that is running on one of them is stopped; the original stays."""
+        cur = self.current
+        for i in media_ids:
+            if cur and cur["media_id"] == i:
+                self.cancel_id = cur["id"]
+            db.run("DELETE FROM jobs WHERE media_id=? AND state IN ('queued','running')", i)
+            db.run("DELETE FROM media WHERE id=?", i)
+
+    def enforce_folders(self):
+        """Erase everything known about files outside the root folders. Runs at startup, as soon as the folders change and
+        before every scan. record() refuses such files too, so the database never holds any."""
+        with db.transaction():
+            roots = config.roots()
+            outside = lambda table: [r for r in db.rows(f"SELECT id, path FROM {table}") if not config.inside(r["path"], roots)]
+            gone = outside("media")
+            self._drop([r["id"] for r in gone])
+            for r in outside("jobs"):  # history
+                db.run("DELETE FROM jobs WHERE id=?", r["id"])
+            titles = [r["id"] for r in outside("titles") if not db.value("SELECT 1 FROM media WHERE title_id=?", r["id"])]
+            for i in titles:
+                db.run("DELETE FROM titles WHERE id=?", i)
+        for i in titles:
+            for poster in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(db._path))), "posters", f"{i}-*.jpg")):
+                os.remove(poster)
+        if gone:
+            log_buffer.forget([r["path"] for r in gone])
+            log.info("removed %d files outside the root folders from the library", len(gone))
+
     def record(self, path, st, info, error=None):
-        """Store what we know about a file and return its id."""
-        d = media.describe(path, config.get("media_dirs"))
+        """Store what we know about a file and return its id, or None if its folder isn't watched (any more)."""
+        d = media.describe(path, config.roots())
         now = time.time()
         with db.transaction():
+            if not config.inside(path, config.roots()):  # checked in the transaction: the folders may have just changed
+                return None
             db.run("INSERT INTO titles(path, name, year, kind, added) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
                    "name=excluded.name, year=excluded.year, kind=excluded.kind", d["title_path"], d["name"], d["year"], d["kind"], now)
             title = db.value("SELECT id FROM titles WHERE path=?", d["title_path"])
@@ -91,14 +144,22 @@ class Engine:
     def look(self, path, source="scan", force=False):
         """Check one file if it is new, changed or due a retry, then queue a fix if it needs one."""
         try:
-            st = os.stat(path)
             path.encode()
-        except OSError:
-            return
         except UnicodeEncodeError:
             log.warning("skipped a file whose name is not valid UTF-8: %r", path)
             return
         row = db.one("SELECT * FROM media WHERE path=?", path)
+        if not config.allowed(path):  # for example a link that leads out of the root folders
+            if row:
+                with db.transaction():
+                    self._drop([row["id"]])
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            return
         if row and db.value("SELECT 1 FROM jobs WHERE media_id=? AND state='running'", row["id"]):
             return
         if source == "scan" and not force and time.time() - st.st_mtime < config.get("min_file_age_minutes") * 60:
@@ -119,6 +180,8 @@ class Engine:
                 self.record(path, st, None, str(e))
                 return
             row = {"id": self.record(path, st, info)}
+            if row["id"] is None:
+                return
         elif row["status"] == "error":
             return
         elif row["nlink"] != st.st_nlink:
@@ -200,15 +263,18 @@ class Engine:
         self.folders_changed.clear()
         self.scan.update(running=True, done=0, total=0, path=None, started=time.time())
         try:
+            self.enforce_folders()
             log.debug("scan started")
             paths, complete = [], True
             def unreadable(e):
                 nonlocal complete
                 complete = False
                 log.warning("cannot read folder: %s", e)
-            for root in config.get("media_dirs"):
+            for root in config.roots():
                 before = len(paths)
                 for folder, subfolders, names in os.walk(root, onerror=unreadable):
+                    if self.stop.is_set() or self.folders_changed.is_set():
+                        return
                     subfolders.sort()
                     for n in sorted(names):
                         if n.startswith(media.TMP):
@@ -249,15 +315,11 @@ class Engine:
             pass
 
     def _forget_missing(self, present):
-        roots = config.get("media_dirs")  # files in folders that are no longer watched go too
-        gone = [r for r in db.rows("SELECT id, path FROM media") if r["path"] not in present
-                and (not config.inside(r["path"], roots) or not os.path.exists(r["path"]))]
+        gone = [r["id"] for r in db.rows("SELECT id, path FROM media") if r["path"] not in present and not os.path.exists(r["path"])]
         with db.transaction():
-            for r in gone:
-                db.run("DELETE FROM jobs WHERE media_id=? AND state='queued'", r["id"])
-                db.run("DELETE FROM media WHERE id=?", r["id"])
+            self._drop(gone)
         if gone:
-            log.info("forgot %d files that were deleted or are outside the media folders", len(gone))
+            log.info("forgot %d files that were deleted", len(gone))
 
     # ---- fixing ----
 
@@ -268,9 +330,12 @@ class Engine:
         finish = lambda state, after=None, error=None: db.run(
             "UPDATE jobs SET state=?, after=?, error=?, finished=? WHERE id=?", state, after, error, time.time(), job["id"])
         try:
+            if not config.allowed(path):
+                raise media.Cancelled()
             st = os.stat(path)
             info = media.probe(path)
-            self.record(path, st, info)
+            if self.record(path, st, info) is None:
+                raise media.Cancelled()
             m = db.one("SELECT m.*, t.languages, t.monitored AS tm FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", job["media_id"])
             preferred = json.loads(m["languages"] or "null") or config.get("preferred_languages")
             order, languages = request.get("order"), request.get("languages")
@@ -436,6 +501,8 @@ class Engine:
             path, source = self.intake.get(timeout=1)
         except queue.Empty:
             return
+        with self.pending_lock:
+            self.pending.discard((path, source))
         self.look(path, source, force=source == "manual")
 
     def _worker(self):
@@ -479,6 +546,7 @@ class Engine:
 
     def start(self):
         self.recover()
+        self.enforce_folders()
         self.evaluate()  # container variables may have changed since last time
         for body in (self._scanner, self._intake, self._worker, self._posters, self._housekeeping):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()

@@ -46,7 +46,7 @@ Compose Manager plugin (or `docker compose up -d --build`).
 ### Upgrading from the version without a web UI
 Keep your container settings and `/config` folder. The first scan re-reads every file once (read only) to learn its
 tracks. Existing Sonarr/Radarr webhooks keep working without a key; System shows a warning until you switch them to
-the address with the key and turn on **Require API key**. The container keeps running as root unless you add `PUID` and `PGID`.
+the address with the key and turn on **Require API key**. The container runs as `PUID`:`PGID`, 99:100 unless you set them.
 
 Unraid doesn't apply template changes to a container you already have. To add the icon and the WebUI menu entry, edit the
 container, switch to Advanced View and set:
@@ -64,9 +64,18 @@ Map `/data` the same way Sonarr/Radarr do (TRaSH layout: `/mnt/user/data` -> `/d
 mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/data/media/tv` and `/movies:/data/media/movies`.
 
 ## Security
+- The app only reads, lists and changes files inside the root folders. Files elsewhere are refused, including through symbolic
+  links, and removing a root folder erases its files from the library, queue and history at once. The container's own folders
+  can't be root folders.
+- For a limit the app itself can't cross, map only the folders it needs instead of all of `/data`, for example
+  `/mnt/user/data/media/movies` -> `/data/media/movies`. Docker then hides everything else from it.
+- It never runs as root unless you set `PUID=0`. The Unraid template and `docker-compose.yml` also make the container
+  read-only and drop its privileges. For a container you already have, add this under Extra Parameters (Advanced View):
+  `--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --cap-add=DAC_OVERRIDE --pids-limit=200`
 - One account, password hashed with scrypt, sign-in attempts limited per address. Sessions are `HttpOnly`, `SameSite=Strict`
   cookies that you can end from Settings. Changing the password signs out every other device.
-- The Plex token and notification secrets are never sent back to the browser.
+- The Plex token and notification secrets are never sent back to the browser, and a saved Plex token is only sent to the address
+  it was saved for. Backups do contain them.
 - The API key only opens the webhook and `GET /api/summary` (counts for dashboards such as Homepage, header `X-Api-Key`).
 - Traffic on port 8787 is plain HTTP. To reach it from outside your network, use a VPN or put it behind an HTTPS reverse
   proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set `TRUSTED_PROXIES` to the proxy's
