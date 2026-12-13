@@ -8,6 +8,7 @@
   <Privileged>false</Privileged>
   <Overview>Puts your preferred-language audio track first and default in every MKV/MP4 so Plex downloads play the right language. Lossless remux. Scans hourly and fixes new imports instantly via a Sonarr/Radarr webhook. Web UI with login to browse the library, watch progress and change settings.</Overview>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/ty8447/plex-audiofix/main/unraid/icon.png</Icon>
   <Category>MediaServer:Video Tools:</Category>
   <Config Name="Web UI port" Target="8787" Default="8787" Mode="tcp" Description="Web UI, also used by the Sonarr/Radarr webhook" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
   <Config Name="Data" Target="/data" Default="/mnt/user/data" Mode="rw" Description="Map this EXACTLY like Sonarr/Radarr do (same host folder, same container path) so no path mapping is needed." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
