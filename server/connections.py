@@ -27,10 +27,10 @@ _open = urllib.request.build_opener(_NoRedirects).open
 MAX_ANSWER = 64 * 1024 * 1024
 
 
-def http(url, data=None, headers=None, timeout=30):
+def http(url, data=None, headers=None, timeout=30, method=None):
     if not url.startswith(("http://", "https://")):
         raise ValueError("address must start with http:// or https://")
-    req = urllib.request.Request(url, data=data, headers={"User-Agent": f"plex-audiofix/{config.VERSION}", **(headers or {})})
+    req = urllib.request.Request(url, data=data, method=method, headers={"User-Agent": f"plex-audiofix/{config.VERSION}", **(headers or {})})
     with _open(req, timeout=timeout) as r:
         answer = r.read(MAX_ANSWER + 1)
     if len(answer) > MAX_ANSWER:

@@ -3,8 +3,8 @@
 
 const SETTINGS_PAGES = [
   ["mediamanagement", "Media Management", "File handling, scanning and root folders", mediaManagementPage],
-  ["profiles", "Profiles", "Preferred audio languages", profilesPage],
-  ["connect", "Connect", "Plex, Sonarr, Radarr and notifications", connectPage],
+  ["profiles", "Profiles", "Language ranking and track choice", profilesPage],
+  ["connect", "Connect", "Media servers, Sonarr, Radarr, Seerr and notifications", connectPage],
   ["general", "General", "Sign-in, API key, logging and backups", generalPage],
   ["ui", "UI", "Dates, theme and color-impaired mode", uiPage],
 ];
@@ -26,10 +26,11 @@ function settingsForm(s) {
   async function save() {
     if (changes.dry_run === false && !await confirmDialog("Turn Off Dry Run", `Files that need fixing (currently ${status.counts.needs_fix.toLocaleString()}) will be queued and rewritten one at a time. Each copy is checked before it replaces the original.`, "Save and Start Fixing")) return;
     Object.values(errors).forEach((e) => { e.hidden = true; });
+    const ranking = ["preferred_languages", "folder_languages", "same_language", "commentary_last", "untagged_language"].some((k) => k in changes);
     try {
       const r = await api("settings", "PUT", { changes });
       Object.keys(changes).forEach((k) => delete changes[k]);
-      toast(r.queued ? `Saved. ${plural(r.queued, "file")} queued.` : "Saved");
+      toast(`Saved.${r.queued ? ` ${plural(r.queued, "file")} queued.` : ranking ? ` ${plural(r.needs_fix, "file")} would be fixed.` : ""}`);
       await loadPreferences();
       await poll();
       render();
@@ -75,6 +76,7 @@ async function mediaManagementPage(s, form) {
   return { nodes: [
     fieldset("File Management",
       form.toggle("dry_run", "Dry Run", "Only show what would be fixed. Fixing a file yourself still works."),
+      form.toggle("monitor_new", "Monitor New Titles", "Fix new titles automatically. When off, a new title waits until you click its bookmark."),
       form.toggle("skip_hardlinked", "Wait for Torrents", "Leave files alone while they are hardlinked to a seeding torrent. Fixing them sooner uses extra disk space.")),
     fieldset("Library Scan",
       form.number("interval_minutes", "Scan Interval", "Minutes between scans. Sonarr and Radarr imports are checked right away."),
@@ -118,24 +120,73 @@ function folderDialog(choose, start) {
 
 // ---- profiles ----
 
-async function profilesPage(s, form) {
-  const box = h("div", {});
-  const draw = (l) => box.replaceChildren(languagePicker(l, (n) => { form.set("preferred_languages", n); draw(n); }));
-  draw(s.preferred_languages.value);
-  return { nodes: [fieldset("Audio Languages", form.field("preferred_languages", "Preferred Audio", box, "The first of these found in a file becomes its first track. To choose differently for one title, such as an anime in Japanese, open that title."))] };
+async function profilesPage(s, form, data) {
+  const folders = { ...s.folder_languages.value };
+  const own = (folder) => {
+    const box = h("div", { class: "stack" });
+    const save = () => form.set("folder_languages", { ...folders });
+    const draw = () => {
+      const pick = h("select", { class: "medium", "aria-label": `Ranking for ${folder}`, onchange: () => { if (pick.value) folders[folder] = [...(form.changes.preferred_languages || s.preferred_languages.value)]; else delete folders[folder]; save(); draw(); } },
+        h("option", { value: "", selected: !folders[folder] }, "Same as above"), h("option", { value: "own", selected: !!folders[folder] }, "Its own ranking"));
+      box.replaceChildren(pick, folders[folder] ? languageRank(folders[folder], (l) => { folders[folder] = l; save(); }) : "");
+    };
+    draw();
+    return h("div", { class: "field" }, h("span", { class: "flabel path" }, folder), box);
+  };
+  return { nodes: [
+    fieldset("Language Ranking",
+      form.field("preferred_languages", "Audio Languages", languageRank(s.preferred_languages.value, (l) => form.set("preferred_languages", l)),
+        `Drag to set the order. Each file's tracks are put in this order, skipping languages it doesn't have; other languages follow. ${data.original_known ? "Original Language comes from Sonarr and Radarr." : "Original Language only works once Sonarr or Radarr is connected under Connect."}`)),
+    fieldset("Ranking by Root Folder", h("p", { class: "dim" }, "For example Japanese first for an anime folder. A single title can have its own ranking too, on its page."), s.media_dirs.value.map(own),
+      form.field("folder_languages", "", h("span", {}))),
+    fieldset("Track Choice",
+      form.choice("same_language", "Same Language", [["file", "First in the file"], ["most", "Most channels (surround)"], ["fewest", "Fewest channels (stereo)"]], "Which track leads when a file has several in one language. Commentary never leads if there is another."),
+      form.toggle("commentary_last", "Commentary Last", "Move commentary tracks behind all other audio"),
+      form.choice("untagged_language", "Untagged Audio", [["", "Leave alone"], ...Object.entries(languages).sort((a, b) => a[1].localeCompare(b[1])).map(([c, n]) => [c, `Assume ${n}`])], "How to treat tracks that don't say which language they are. Tagged tracks always win."))] };
 }
 
 // ---- connect ----
 
 async function connectPage(s, _, data) {
   const c = await api("connections");
-  const card = (name, labels, onclick) => h("button", { class: "card-button", onclick }, h("span", { class: "card-name" }, name), h("span", { class: "labels" }, labels.map(([t, on]) => h("span", { class: "label" + (on ? " good" : "") }, t))));
+  const card = (name, labels, onclick) => h("button", { class: "card-button", onclick }, h("span", { class: "card-name" }, name), h("span", { class: "labels" }, labels.map(([t, on, bad]) => h("span", { class: "label" + (on ? " good" : bad ? " bad" : "") }, t))));
   const plexOn = s.plex_url.value && s.plex_token.set;
+  const apps = await api("services"), types = Object.entries(apps.types);
+  const mine = (group) => apps.items.filter((x) => apps.types[x.type].group === group).map((x) => card(x.name, x.error ? [["Not Working", false, true]] : apps.types[x.type].does.map((d) => [d, true]), () => serviceDialog(apps, x.type, x)));
+  const add = (group, label) => h("button", { class: "card-button add", "aria-label": `Add ${label}`, title: `Add ${label}`, onclick: () => pickService(apps, types.filter(([, t]) => t.group === group)) }, icon("plus"));
   return { save: false, nodes: [
-    fieldset("Media Server", h("div", { class: "cards" }, card("Plex Media Server", plexOn ? [["Posters", true], ["Library Refresh", true]] : [["Not Connected"]], () => plexDialog(s)))),
-    fieldset("Sonarr and Radarr", h("div", { class: "cards" }, card("Webhook", [["On Import", true], ["On Upgrade", true], s.webhook_require_key.value ? ["Key Required", true] : ["Key Optional"]], () => webhookDialog(s, data.api_key)))),
+    fieldset("Media Servers", h("div", { class: "cards" }, card("Plex Media Server", plexOn ? [["Posters", true], ["Library Refresh", true]] : [["Not Connected"]], () => plexDialog(s)), mine("media"), add("media", "Jellyfin or Emby"))),
+    fieldset("Sonarr and Radarr", h("div", { class: "cards" }, card("Webhook", [["On Import", true], ["On Upgrade", true], s.webhook_require_key.value ? ["Key Required", true] : ["Key Optional"]], () => webhookDialog(s, data.api_key)), mine("arr"), add("arr", "Sonarr or Radarr"))),
+    fieldset("Requests", h("div", { class: "cards" }, mine("requests"), add("requests", "Seerr"))),
     fieldset("Notifications", h("div", { class: "cards" }, c.items.map((x) => card(x.name, x.events.length ? x.events.map((e) => [c.events[e], true]) : [["Disabled"]], () => connectionDialog(c, x.type, x))),
       h("button", { class: "card-button add", "aria-label": "Add notification", onclick: () => pickType(c) }, icon("plus"))))] };
+}
+
+function pickService(apps, choices) {
+  if (choices.length === 1) return serviceDialog(apps, choices[0][0]);
+  const d = modal("Add Service", h("div", { class: "cards small" }, choices.map(([id, t]) => h("button", { class: "card-button", onclick: () => { d.close(); serviceDialog(apps, id); } }, h("span", { class: "card-name" }, t.label)))),
+    [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
+}
+
+const ABOUT = {
+  media: "Gives titles their posters, and is told when a file was fixed so it reads it again.",
+  arr: "Tells the original language of each title, reads fixed files again, and can download a new copy of a broken file.",
+  requests: "Titles that someone requested are fixed before the rest, and their page shows who asked for them.",
+};
+
+function serviceDialog(apps, type, item) {
+  const t = apps.types[type], path = item ? `services/${item.id}` : "services";
+  const name = h("input", { value: item?.name || t.label, maxlength: "60" });
+  const url = h("input", { value: item?.url || "", placeholder: `http://192.168.1.10:${t.port}`, spellcheck: "false" });
+  const key = h("input", { type: "password", autocomplete: "off", placeholder: item ? "Saved. Type to replace it." : "" });
+  const map = h("textarea", { rows: 2, spellcheck: "false", placeholder: "/data/media:/media", value: (item?.path_map || []).join("\n") });
+  const value = () => ({ type, name: name.value, url: url.value, api_key: key.value, path_map: toLines(map) });
+  const d = modal(`${item ? "Edit" : "Add"} ${t.label}`, [h("p", { class: "dim" }, ABOUT[t.group]), item?.error && h("p", { class: "error-text" }, item.error), plainField("Name", name), plainField("Address", url), plainField("API Key", key, t.hint),
+    t.group !== "requests" && plainField("Path Map", map, `Only needed if ${t.label} sees your media at a different path. Container path first, one per line.`)], [
+    item && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Remove Service", `Remove ${item.name}? Nothing changes in ${t.label} itself.`, "Remove", true)) { await api(path, "DELETE"); d.close(); render(); } }) }, "Remove"),
+    h("button", { class: "btn", onclick: act(async () => toast((await api(`${path}/test`, "POST", value())).message)) }, "Test"),
+    h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
+    h("button", { class: "btn primary", onclick: act(async () => { await api(path, item ? "PUT" : "POST", value()); toast("Saved"); d.close(); render(); }) }, "Save")]);
 }
 
 function pickType(c) {

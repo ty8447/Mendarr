@@ -68,6 +68,59 @@ def probe(path):
     return {"tracks": tracks, "duration": duration}
 
 
+# kind: can a new copy help?
+PROBLEMS = {"missing": True, "empty": True, "damaged": True, "disk": True, "permission": False, "unavailable": False}
+DAMAGE = re.compile(r"ended prematurely|invalid data|corrupt|truncat|error reading|input/output error|partial file|invalid nal|error while decoding", re.I)
+
+
+def check(path, root, deep=False, cancelled=lambda: False):
+    """Find out why a file can't be used. -> (kind or None if it is fine, explanation). `deep` reads the whole file."""
+    try:
+        if not os.listdir(root):
+            return "unavailable", f"The folder {root} is empty right now. Its share or disk may not be mounted."
+    except OSError as e:
+        return "unavailable", f"The folder {root} can't be opened: {e.strerror}."
+    try:
+        size = os.stat(path).st_size
+        if not size:
+            return "empty", "The file is empty (0 bytes). The download or copy never finished."
+        with open(path, "rb") as f:
+            f.read(65536)
+            f.seek(max(0, size - 65536))
+            f.read(65536)
+    except FileNotFoundError:
+        return "missing", "The file is no longer there."
+    except PermissionError:
+        return "permission", "The app isn't allowed to read this file. Fix its owner or permissions (on Unraid: Tools > New Permissions)."
+    except OSError as e:
+        return "disk", f"The disk reported an error while reading this file: {e.strerror}. Check the health of that drive first."
+    try:
+        probe(path)
+    except subprocess.TimeoutExpired:
+        return "disk", "Reading the file took far too long. Check the health of that drive first."
+    except Exception as e:
+        return "damaged", f"The file can be opened, but it isn't a working video: {e}"
+    if deep:
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", *SAFE_INPUT, "-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "null", "-"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=out)
+            try:
+                while proc.poll() is None:
+                    if cancelled():
+                        raise Cancelled()
+                    time.sleep(0.2)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            out.seek(0)
+            lines = out.read(1 << 20).decode("utf-8", "replace").splitlines()
+        bad = next((l for l in lines if DAMAGE.search(l)), None)
+        if bad or proc.returncode:
+            return "damaged", f"Part of the file is damaged: {(bad or (lines or ['unknown error'])[-1]).strip()[:200]}"
+    return None, "The whole file can be read." if deep else "The file can be read."
+
+
 def audio_of(tracks):
     return [t for t in tracks if t["type"] == "audio"]
 
@@ -76,21 +129,31 @@ def langs_of(tracks):
     return "/".join(t["lang"] for t in audio_of(tracks))
 
 
-def plan(tracks, preferred):
-    """-> (status, audio tracks in desired order or None)"""
+def plan(tracks, ranking, same="file", commentary_last=False, untagged=""):
+    """-> (status, audio tracks in desired order or None)
+
+    The best track of each ranked language comes first, in ranking order; everything else keeps its place after them.
+    `same` picks between tracks in the same language: the first in the file, or the one with the most or fewest channels.
+    `untagged` is the language to assume for tracks without one."""
     audio = audio_of(tracks)
     if not audio:
         return "no_audio", None
     if len(audio) < 2:
         return "single_audio", None
-    pick = lambda commentary_ok: next((t for l in preferred for t in audio
-                                       if t["lang"] == l and (commentary_ok or not t["commentary"])), None)
-    pref = pick(False) or pick(True)
-    if not pref:
+    lang = lambda t: untagged if untagged and t["lang"] == "und" else t["lang"]
+    size = {"most": lambda t: -t["channels"], "fewest": lambda t: t["channels"] or 99}.get(same, lambda t: 0)
+    best = [min((t for t in audio if lang(t) == l), key=lambda t: (t["commentary"], t["lang"] == "und", size(t)), default=None) for l in ranking]
+    best = [t for t in best if t]
+    if not best:
         return "no_preferred", None
-    if audio[0] is pref and pref["default"] and not any(t["default"] for t in audio[1:]):
+    front = [t for t in best if not t["commentary"]] or best  # commentary only leads when there is nothing else
+    rest = [t for t in audio if not any(t is f for f in front)]
+    if commentary_last:
+        rest.sort(key=lambda t: t["commentary"])
+    order = front + rest
+    if all(a is b for a, b in zip(order, audio)) and [t["default"] for t in audio] == [True] + [False] * (len(audio) - 1):
         return "ok", None
-    return "needs_fix", [pref] + [t for t in audio if t is not pref]
+    return "needs_fix", order
 
 
 def tmp_path(path):

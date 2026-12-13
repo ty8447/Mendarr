@@ -1,7 +1,7 @@
 """Finds files, decides what needs fixing, and works through the queue one remux at a time."""
-import collections, glob, http.client, json, logging, os, queue, shutil, stat, threading, time, urllib.parse
+import collections, glob, http.client, json, logging, os, queue, re, shutil, stat, threading, time, urllib.parse
 
-from . import backup, config, connections, db, media
+from . import backup, config, connections, db, media, services
 
 log = logging.getLogger("audiofix")
 MAX_TRIES = 3
@@ -55,6 +55,8 @@ def health():
             add("error", f"Root folder {d} is read-only", "Map it read/write and check PUID and PGID.")
     if engine.plex_error:
         add("warning", f"Plex: {engine.plex_error}", "Test the connection in Settings > Connect.")
+    for name, problem in engine.service_errors.copy().items():
+        add("warning", f"{name}: {problem}", "Test the connection in Settings > Connect.")
     if not config.get("webhook_require_key"):
         add("warning", "The Sonarr/Radarr webhook accepts requests without a key",
             "Copy the address from Settings > Connect into Sonarr and Radarr, then turn on Require API Key.")
@@ -77,7 +79,9 @@ class Engine:
         self.fixed_names, self.failed_names = [], []  # since the queue was last empty, for notifications
         self.ran = {}                # task name: (started, seconds it took)
         self.reported = None         # health problems already notified about
-        self.plex_dirs = set()
+        self.checks, self.to_check = {}, queue.Queue(maxsize=5000)  # media id: what a check of a broken file found
+        self.changed = set()         # fixed files that the other apps haven't been told about
+        self.service_data, self.service_errors, self.service_due = {}, {}, 0
         self.eval_lock = threading.RLock()
 
     # ---- looking at files ----
@@ -99,6 +103,7 @@ class Engine:
         for i in media_ids:
             if cur and cur["media_id"] == i:
                 self.cancel_id = cur["id"]
+            self.checks.pop(i, None)
             db.run("DELETE FROM jobs WHERE media_id=? AND state IN ('queued','running')", i)
             db.run("DELETE FROM media WHERE id=?", i)
 
@@ -129,10 +134,14 @@ class Engine:
         with db.transaction():
             if not config.inside(path, config.roots()):  # checked in the transaction: the folders may have just changed
                 return None
-            db.run("INSERT INTO titles(path, name, year, kind, added) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
-                   "name=excluded.name, year=excluded.year, kind=excluded.kind", d["title_path"], d["name"], d["year"], d["kind"], now)
+            db.run("INSERT INTO titles(path, name, year, kind, added, monitored) VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+                   "name=excluded.name, year=excluded.year, kind=excluded.kind", d["title_path"], d["name"], d["year"], d["kind"], now, int(config.get("monitor_new")))
             title = db.value("SELECT id FROM titles WHERE path=?", d["title_path"])
-            db.run("INSERT INTO media(path, added) VALUES(?, ?) ON CONFLICT(path) DO NOTHING", path, now)
+            if not db.value("SELECT 1 FROM media WHERE path=?", path):
+                # An upgrade of an episode keeps its choice; otherwise new files follow their season.
+                before = db.value("SELECT monitored FROM media WHERE title_id=? AND season=? AND episode=? ORDER BY id DESC LIMIT 1", title, d["season"], d["episode"])
+                off = d["season"] in json.loads(db.value("SELECT seasons_off FROM titles WHERE id=?", title) or "[]") and d["kind"] == "show"
+                db.run("INSERT INTO media(path, added, monitored) VALUES(?,?,?)", path, now, before if before is not None else int(not off))
             db.run("UPDATE media SET title_id=?, season=?, episode=?, size=?, mtime=?, nlink=?, checked=? WHERE path=?",
                    title, d["season"], d["episode"], st.st_size, st.st_mtime, st.st_nlink, now, path)
             if error:
@@ -166,6 +175,7 @@ class Engine:
             return  # may still be copying
         changed = not row or (row["size"], row["mtime"]) != (st.st_size, st.st_mtime)
         if row and changed:
+            self.checks.pop(row["id"], None)
             db.run("UPDATE media SET manual=0, tries=0 WHERE id=?", row["id"])
         elif row and force:
             db.run("UPDATE media SET tries=0 WHERE id=?", row["id"])
@@ -191,8 +201,8 @@ class Engine:
     def evaluate(self, ids=None, source="scan", title=None, include_errors=False):
         """Re-decide the status of known files from stored track lists; never reads the media itself."""
         with self.eval_lock:
-            preferred, dry, skip = config.get("preferred_languages"), config.get("dry_run"), config.get("skip_hardlinked")
-            sql = ("SELECT m.*, t.languages, t.monitored AS title_monitored, t.name FROM media m JOIN titles t ON t.id=m.title_id "
+            rules, dry, skip = config.Rules(), config.get("dry_run"), config.get("skip_hardlinked")
+            sql = ("SELECT m.*, t.languages, t.original, t.requested_by, t.monitored AS title_monitored, t.name FROM media m JOIN titles t ON t.id=m.title_id "
                    "WHERE m.tracks IS NOT NULL")
             found = ([db.one(sql + " AND m.id=?", i) for i in ids] if ids is not None else
                      db.rows(sql + " AND m.title_id=?", title) if title is not None else db.rows(sql))
@@ -201,7 +211,7 @@ class Engine:
                 for m in filter(None, found):
                     if m["status"] == "error" and not include_errors:
                         continue
-                    status, order = media.plan(json.loads(m["tracks"]), json.loads(m["languages"] or "null") or preferred)
+                    status, order = rules.plan(json.loads(m["tracks"]), m["path"], m["languages"], m["original"])
                     if m["manual"]:
                         status = "manual"
                     elif status == "needs_fix" and skip and (m["nlink"] or 1) > 1:
@@ -221,17 +231,17 @@ class Engine:
         if m["episode"] is not None:
             label += f" S{m['season'] or 0:02d}E{m['episode']:02d}"
         return db.run("INSERT OR IGNORE INTO jobs(media_id, path, label, title_id, state, source, priority, request, size, before, created) "
-                      "VALUES(?,?,?,?,'queued',?,?,?,?,?,?)", m["id"], m["path"], label, m["title_id"], source, PRIORITY[source],
+                      "VALUES(?,?,?,?,'queued',?,?,?,?,?,?)", m["id"], m["path"], label, m["title_id"], source, max(PRIORITY[source], 1 if m["requested_by"] else 0),
                       json.dumps(request) if request else None, m["size"], media.langs_of(json.loads(m["tracks"])), time.time()).rowcount
 
     def request_fix(self, media_id, order=None, languages=None):
         """A person pressed Fix: queue it whatever dry run, monitoring or hardlinks say."""
-        m = db.one("SELECT m.*, t.name, t.languages FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", media_id)
+        m = db.one("SELECT m.*, t.name, t.languages, t.original, t.requested_by FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", media_id)
         if not m or not m["tracks"]:
             raise ValueError("This file hasn't been read yet. Scan it first.")
         tracks = json.loads(m["tracks"])
         if order is None:
-            status, audio = media.plan(tracks, json.loads(m["languages"] or "null") or config.get("preferred_languages"))
+            status, audio = config.Rules().plan(tracks, m["path"], m["languages"], m["original"])
             if status != "needs_fix":
                 raise ValueError("This file doesn't need fixing.")
             request = {"auto": True}
@@ -246,6 +256,41 @@ class Engine:
                 raise ValueError("This file is being fixed right now.")
         self.wake.set()
 
+    def order_with(self, media_id, languages):
+        """The order the ranking gives a file once some of its tracks have been given these languages ({track id: code})."""
+        m = db.one("SELECT m.path, m.tracks, t.languages, t.original FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", media_id)
+        languages = {int(k): v for k, v in languages.items()}
+        tracks = [{**t, "lang": languages.get(t["id"], t["lang"])} for t in json.loads(m["tracks"] or "[]")]
+        return [t["id"] for t in config.Rules().plan(tracks, m["path"], m["languages"], m["original"])[1] or media.audio_of(tracks)]
+
+    def tag_unknown(self, title_id, language):
+        """Queue every file of a title that has exactly one audio track without a language, to give it this one."""
+        n = 0
+        for m in db.rows("SELECT id, tracks FROM media WHERE title_id=? AND status!='error' AND tracks IS NOT NULL", title_id):
+            unknown = [t["id"] for t in media.audio_of(json.loads(m["tracks"])) if t["lang"] == "und"]
+            if len(unknown) == 1:
+                languages = {str(unknown[0]): language}
+                try:
+                    self.request_fix(m["id"], self.order_with(m["id"], languages), languages)
+                    n += 1
+                except ValueError:
+                    pass  # being fixed right now
+        return n
+
+    def monitor_season(self, title_id, season, on):
+        with db.transaction():
+            off = set(json.loads(db.value("SELECT seasons_off FROM titles WHERE id=?", title_id) or "[]"))
+            off = off - {season} if on else off | {season}
+            db.run("UPDATE titles SET seasons_off=? WHERE id=?", json.dumps(sorted(off, key=lambda s: (s is None, s))), title_id)
+            db.run("UPDATE media SET monitored=? WHERE title_id=? AND season IS ?", int(on), title_id, season)
+
+    def monitor_episodes(self, title_id, which):
+        """all: everything; none: nothing, nor new episodes in these seasons; future: only what arrives from now on."""
+        seasons = [r["season"] for r in db.rows("SELECT DISTINCT season FROM media WHERE title_id=? ORDER BY season IS NULL, season", title_id)]
+        with db.transaction():
+            db.run("UPDATE titles SET monitored=1, seasons_off=? WHERE id=?", json.dumps(seasons if which == "none" else []), title_id)
+            db.run("UPDATE media SET monitored=? WHERE title_id=?", int(which == "all"), title_id)
+
     def cancel(self, job_id):
         """Remove a job. Automatic ones also stop being monitored, or the next scan would queue them again."""
         job = db.one("SELECT * FROM jobs WHERE id=? AND state IN ('queued','running')", job_id)
@@ -256,6 +301,64 @@ class Engine:
         self.cancel_id = job_id
         db.run("DELETE FROM jobs WHERE id=? AND state='queued'", job_id)
         return True
+
+    # ---- broken files ----
+
+    def check(self, media_id):
+        if not (self.checks.get(media_id) or {}).get("running"):
+            self.checks[media_id] = dict(running=True)
+            self.to_check.put(media_id)
+
+    def _inspect(self, path, deep, cancelled=lambda: False):
+        root = next(r for r in config.roots() if config.inside(path, [r]))
+        kind, message = media.check(path, root, deep, cancelled)
+        return dict(running=False, kind=kind, message=message, replaceable=media.PROBLEMS.get(kind, False), deep=deep, time=time.time())
+
+    def run_check(self, media_id):
+        """Try to open a file that failed before. If it works now, its error is cleared and it is judged again."""
+        m = db.one("SELECT id, path FROM media WHERE id=?", media_id)
+        if not m or not config.allowed(m["path"]):
+            self.checks.pop(media_id, None)
+            return
+        path = m["path"]
+        try:
+            found = self._inspect(path, False)
+            if not found["kind"]:
+                found = self._inspect(path, True, lambda: self.stop.is_set() or not config.allowed(path))
+        except media.Cancelled:
+            self.checks.pop(media_id, None)
+            return
+        except Exception as e:
+            found = dict(running=False, kind="unknown", message=f"The check itself failed: {e}", replaceable=False, deep=False, time=time.time())
+        if found["kind"]:
+            log.warning("checked %s: %s", path, found["message"])
+            db.run("UPDATE media SET status='error', detail=? WHERE id=?", found["message"][:500], media_id)
+        else:
+            log.info("checked %s: %s", path, found["message"])
+            self.look(path, "manual", force=True)
+        self.checks[media_id] = found
+
+    def redownload(self, media_id):
+        """Ask Sonarr or Radarr for a new copy. Only for files that are broken right now, whatever the browser says."""
+        m = db.one("SELECT m.*, t.name FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", media_id)
+        if not config.allowed(m["path"]):
+            raise ValueError("This file is outside the root folders.")
+        if db.value("SELECT 1 FROM jobs WHERE media_id=? AND state='running'", media_id):
+            raise ValueError("This file is being fixed right now.")
+        known, now = self.checks.get(media_id) or {}, self._inspect(m["path"], False)
+        if not now["kind"] and known.get("deep") and known.get("kind") == "damaged":
+            now = known
+        if not now["replaceable"]:
+            raise ValueError("This file can be read, so it isn't replaced. Check it first." if not now["kind"] else now["message"])
+        name = services.redownload(m["path"])
+        log.info("%s removed %s and is looking for a new copy", name, m["path"])
+        label = m["name"] + (f" S{m['season'] or 0:02d}E{m['episode']:02d}" if m["episode"] is not None else "")
+        with db.transaction():
+            self._drop([media_id])
+            db.run("INSERT INTO jobs(media_id, path, label, title_id, state, source, size, error, created, finished) VALUES(?,?,?,?,'replaced','manual',?,?,?,?)",
+                   media_id, m["path"], label, m["title_id"], m["size"], f"{name} is looking for a new copy", time.time(), time.time())
+        self.checks.pop(media_id, None)
+        return name
 
     # ---- scanning ----
 
@@ -336,11 +439,11 @@ class Engine:
             info = media.probe(path)
             if self.record(path, st, info) is None:
                 raise media.Cancelled()
-            m = db.one("SELECT m.*, t.languages, t.monitored AS tm FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", job["media_id"])
-            preferred = json.loads(m["languages"] or "null") or config.get("preferred_languages")
+            m = db.one("SELECT m.*, t.languages, t.original, t.monitored AS tm FROM media m JOIN titles t ON t.id=m.title_id WHERE m.id=?", job["media_id"])
+            wanted = lambda tracks: config.Rules().plan(tracks, path, m["languages"], m["original"])
             order, languages = request.get("order"), request.get("languages")
             if order is None:
-                status, audio = media.plan(info["tracks"], preferred)
+                status, audio = wanted(info["tracks"])
                 held = job["source"] != "manual" and (
                     config.get("dry_run") or not m["monitored"] or not m["tm"] or (config.get("skip_hardlinked") and st.st_nlink > 1))
                 if status != "needs_fix" or held:  # something changed since it was queued
@@ -352,13 +455,13 @@ class Engine:
                 self.current.update(done=n, total=st.st_size, phase="Verifying" if n >= st.st_size * 0.995 else "Remuxing")
             new = media.remux(path, info, order, languages, progress, lambda: self.cancel_id == job["id"] or self.stop.is_set())
             self.record(path, os.stat(path), new)
-            manual = int(media.plan(new["tracks"], preferred)[0] == "needs_fix")  # automatic rules would undo this choice
+            manual = int(wanted(new["tracks"])[0] == "needs_fix")  # automatic rules would undo this choice
             db.run("UPDATE media SET fixed_at=?, tries=0, manual=? WHERE id=?", time.time(), manual, m["id"])
             finish("done", media.langs_of(new["tracks"]))
             self.evaluate([m["id"]], include_errors=True)
             log.info("fixed %s [%s -> %s]", path, media.langs_of(info["tracks"]), media.langs_of(new["tracks"]))
             self.fixed_names.append(job["label"])
-            self.plex_dirs.add(os.path.dirname(path))
+            self.changed.add(path)
         except media.Cancelled:
             if self.stop.is_set():
                 db.run("UPDATE jobs SET state='queued' WHERE id=?", job["id"])
@@ -376,8 +479,10 @@ class Engine:
     def work_one(self):
         """Run the next job. Returns False if there was nothing to do."""
         job = None if config.internal("paused") else db.one("SELECT * FROM jobs WHERE state='queued' ORDER BY priority DESC, id LIMIT 1")
-        if self.plex_dirs and (not job or os.path.dirname(job["path"]) not in self.plex_dirs):
-            self.refresh_plex()
+        if self.changed and (not job or os.path.dirname(job["path"]) not in {os.path.dirname(p) for p in self.changed}):
+            changed, self.changed = self.changed, set()
+            self.refresh_plex({os.path.dirname(p) for p in changed})
+            self.refresh_services(changed)
         if not job:
             if not db.value("SELECT 1 FROM jobs WHERE state='queued'"):
                 self.report_queue()
@@ -402,8 +507,7 @@ class Engine:
 
     # ---- Plex ----
 
-    def refresh_plex(self):
-        dirs, self.plex_dirs = self.plex_dirs, set()
+    def refresh_plex(self, dirs):
         if not plex_ready():
             return
         try:
@@ -469,6 +573,80 @@ class Engine:
                     break
         return index
 
+    # ---- the other apps ----
+
+    def _with_service(self, s, work):
+        """Run something that talks to a service; problems end up on the Status page instead of stopping anything."""
+        try:
+            result = work()
+            self.service_errors.pop(s["name"], None)
+            return result
+        except Exception as e:
+            problem = str(e) if type(e) is ValueError else connections.explain(e)
+            if self.service_errors.get(s["name"]) != problem:
+                log.warning("%s: %s", s["name"], problem)
+            self.service_errors[s["name"]] = problem
+
+    def refresh_services(self, paths):
+        for s in services.all():
+            if services.TYPES[s["type"]]["group"] == "arr" and s["id"] not in self.service_data:
+                facts = self._with_service(s, lambda: services.load(s))
+                if facts is None:
+                    continue
+                self.service_data[s["id"]] = facts
+            if self._with_service(s, lambda: services.announce(s, paths, self.service_data.get(s["id"], []))):
+                log.info("asked %s to look at %d changed files", s["name"], len(paths))
+
+    def sync_services(self):
+        """Fetch what the services know once an hour, and match it to the library every time, as new titles may have appeared."""
+        current = services.all()
+        ids = {s["id"] for s in current}
+        self.service_data = {k: v for k, v in self.service_data.items() if k in ids}
+        self.service_errors = {k: v for k, v in self.service_errors.items() if k in {s["name"] for s in current}}
+        if time.time() > self.service_due:
+            self.service_due = time.time() + 3600
+            for s in current:
+                facts = self._with_service(s, lambda: services.load(s))
+                if facts is not None:
+                    self.service_data[s["id"]] = facts
+        if not current:
+            return
+        known, wanted = {}, {}
+        for s in current:
+            for f in self.service_data.get(s["id"], []):
+                if s["type"] != "seerr":
+                    entry = known.setdefault(f["path"], {})
+                    for k in ("tmdb", "tvdb", "original", "art"):
+                        if f.get(k) and not entry.get(k):
+                            entry[k] = f[k]
+                    continue
+                for key in (("tmdb", f["kind"], f["tmdb"]), ("tvdb", "show", f["tvdb"] if f["kind"] == "show" else None)):
+                    if key[2]:
+                        wanted.setdefault(key, f["who"])
+        seerrs = [s["id"] for s in current if s["type"] == "seerr"]
+        requests_known = bool(seerrs) and all(i in self.service_data for i in seerrs)
+        judge = []
+        with db.transaction():
+            for t in db.rows("SELECT id, path, kind, art, tmdb, tvdb, original, requested_by FROM titles"):
+                new, found = dict(t), known.get(t["path"], {})
+                for k, v in re.findall(r"[\[{](tmdb|tvdb)(?:id)?[-=](\d{1,9})[\]}]", os.path.basename(t["path"]), re.I):
+                    new[k.lower()] = int(v)
+                new.update({k: found[k] for k in ("tmdb", "tvdb", "original") if k in found})
+                if "art" in found and not (plex_ready() and (t["art"] or "").startswith("/")):
+                    new["art"] = found["art"]
+                if requests_known:
+                    new["requested_by"] = wanted.get(("tmdb", t["kind"], new["tmdb"])) or wanted.get(("tvdb", t["kind"], new["tvdb"]))
+                if new != t:
+                    db.run("UPDATE titles SET art=?, tmdb=?, tvdb=?, original=?, requested_by=? WHERE id=?",
+                           new["art"], new["tmdb"], new["tvdb"], new["original"], new["requested_by"], t["id"])
+                    if new["original"] != t["original"]:
+                        judge.append(t["id"])
+        if len(judge) > 50:
+            self.evaluate()
+        else:
+            for i in judge:
+                self.evaluate(title=i)
+
     # ---- threads ----
 
     def recover(self):
@@ -510,9 +688,16 @@ class Engine:
         if not self.work_one():
             self.wake.wait(5)
 
+    def _checker(self):
+        try:
+            self.run_check(self.to_check.get(timeout=1))
+        except queue.Empty:
+            pass
+
     def _posters(self):  # its own thread, so posters appear while a long scan is still running
         self.art_now.clear()
         self.sync_art()
+        self.sync_services()
         self.art_now.wait(30)
 
     def back_up(self, kind):
@@ -530,7 +715,7 @@ class Engine:
 
     def tasks(self):
         rows = [("scan", "Scan Library", config.get("interval_minutes") * 60, self.scan["next"], self.scan["running"]),
-                ("posters", "Refresh Plex Posters", None, self.art_due if plex_ready() and self.art_due else None, False),
+                ("posters", "Refresh Posters and Details", None, min([d for d in (self.art_due if plex_ready() else 0, self.service_due if services.all() else 0) if d], default=None), False),
                 ("backup", "Backup", config.get("backup_interval_days") * 86400, backup.due(), False)]
         return [dict(id=i, name=n, interval=every, next=due, running=busy, last=self.ran.get(i, (None, None))[0], took=self.ran.get(i, (None, None))[1])
                 for i, n, every, due, busy in rows]
@@ -539,7 +724,7 @@ class Engine:
         if name == "scan" and not self.scan["running"]:
             self.scan_now.set()
         elif name == "posters":
-            self.art_due = 0
+            self.art_due = self.service_due = 0
             self.art_now.set()
         elif name == "backup":
             self.back_up("manual")
@@ -548,7 +733,7 @@ class Engine:
         self.recover()
         self.enforce_folders()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker, self._posters, self._housekeeping):
+        for body in (self._scanner, self._intake, self._worker, self._checker, self._posters, self._housekeeping):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 
