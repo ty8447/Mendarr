@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from . import db
 from .media import LANGUAGES, norm
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
 _bool = lambda s: s.strip().lower() in ("1", "true", "yes")
@@ -41,6 +41,8 @@ BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
 NUMBERS = {"interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
            "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days")}
 CHOICES = {"log_level": ("debug", "info", "warning"), "ui_theme": ("auto", "dark", "light"), "ui_time_format": ("12h", "24h")}
+# Parts of the container that are never media, whatever MEDIA_DIRS or the settings page say.
+SYSTEM = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr")
 EXTENSIONS = tuple("." + x.lower().lstrip(".") for x in _csv(os.environ.get("EXTENSIONS", "mkv,mp4,m4v")))
 
 
@@ -106,7 +108,9 @@ def validate(key, val):
             for p in val:
                 if not os.path.isabs(p) or not os.path.isdir(p):
                     raise ValueError(f"{p} is not a folder inside the container.")
-            val = list(dict.fromkeys(os.path.normpath(p) for p in val))
+                if system_folder(p):
+                    raise ValueError(f"{p} belongs to the container itself and can't hold media.")
+            val = list(dict.fromkeys("/" + os.path.normpath(p).lstrip("/") for p in val))
         elif bad := [p for p in val if not re.fullmatch(r"/[^:]*:/.*", p)]:
             raise ValueError(f"{bad[0]} should look like /from/path:/to/path.")
         return val
@@ -134,6 +138,8 @@ def save(changes, reset=()):
             clean[k] = validate(k, v)
         except ValueError as e:
             errors[k] = str(e)
+    if not errors and _misdirects_token(clean, reset):
+        errors["plex_url"] = "Enter the Plex token again. A saved token is only ever sent to the address it was saved for."
     if errors:
         return errors
     with db.transaction():
@@ -143,6 +149,16 @@ def save(changes, reset=()):
             if k in SETTINGS:
                 db.run("DELETE FROM settings WHERE k=?", k)
     return {}
+
+
+def _misdirects_token(clean, reset):
+    """Would this save pair an already stored token with another address? That would let a hijacked session steal it."""
+    after = lambda k: from_env(k) if k in reset else clean.get(k, get(k))
+    url, token = after("plex_url"), after("plex_token")
+    typed = clean.get("plex_token") and "plex_token" not in reset
+    same = (url, token) == (get("plex_url"), get("plex_token"))
+    container = (url, token) == (from_env("plex_url"), from_env("plex_token"))
+    return bool(url and token and not (typed or same or container))
 
 
 def remap(path, mapping):
@@ -158,3 +174,22 @@ def inside(path, roots):
     """True if path is really under one of roots (no ../ tricks, /media2 is not inside /media)."""
     path = os.path.normpath(path)
     return any(path.startswith(os.path.normpath(r).rstrip(os.sep) + os.sep) for r in roots)
+
+
+def system_folder(path):
+    """True for the container's own folders, including this app's code and its database."""
+    real = os.path.realpath(path)
+    app = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    own = (*SYSTEM, app, os.path.dirname(os.path.realpath(db._path)))
+    return real == "/" or any(real == d or real.startswith(d + "/") for d in own)
+
+
+def roots():
+    """The only folders this app may look in."""
+    return [d for d in get("media_dirs") if not system_folder(d)]
+
+
+def allowed(path):
+    """The one rule for touching a file: it is in a root folder, and still is after following every symbolic link."""
+    dirs = roots()
+    return inside(path, dirs) and inside(os.path.realpath(path), [os.path.realpath(d) for d in dirs])

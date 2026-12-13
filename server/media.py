@@ -31,6 +31,11 @@ def norm(lang):
     return ALIASES.get(code, code or "und")
 
 
+# A file can call itself .mp4 and really be a playlist that points at other files or at the network. ffmpeg would follow it,
+# so only real media containers are opened, and only from disk.
+SAFE_INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpegts,mpeg,asf,flv,ogg"]
+
+
 def run(cmd, ok=(0,)):
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if r.returncode not in ok:
@@ -53,7 +58,7 @@ def probe(path):
         duration = (data.get("container", {}).get("properties", {}).get("duration") or 0) / 1e9
     else:
         kinds = {"video": "video", "audio": "audio", "subtitle": "subtitles"}
-        data = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path]))
+        data = json.loads(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_streams", "-show_format", "-of", "json", path]))
         tracks = [track(s["index"], kinds.get(s.get("codec_type"), "other"), g.get("language"), d.get("default"),
                         d.get("comment"), g.get("title"), CODECS.get(s.get("codec_name"), s.get("codec_name")), s.get("channels"))
                   for s in data.get("streams", []) for g, d in [(s.get("tags", {}), s.get("disposition", {}))]]
@@ -142,7 +147,7 @@ def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=
         # Data/timecode streams can't always be copied. "-f mp4" because ffmpeg's .m4v muxer rejects HEVC and E-AC-3;
         # "-strict unofficial" keeps Dolby Vision metadata.
         full = [t for t in full if t["type"] != "other"]
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, *[x for t in full for x in ("-map", f"0:{t['id']}")],
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", *SAFE_INPUT, "-i", path, *[x for t in full for x in ("-map", f"0:{t['id']}")],
                "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-strict", "unofficial", "-movflags", "+faststart"]
         for i, t in enumerate(audio):
             cmd += [f"-disposition:a:{i}", "+default" if i == 0 else "-default"]
@@ -150,6 +155,8 @@ def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=
                 cmd += [f"-metadata:s:a:{i}", f"language={t['lang']}"]
         cmd, ok = cmd + ["-f", "mp4", tmp], (0,)
 
+    if os.path.lexists(tmp):  # never write through something that is already there, such as a planted link
+        os.remove(tmp)
     try:
         _execute(cmd, tmp, st.st_size, progress, cancelled, ok)
         new = probe(tmp)
@@ -166,7 +173,7 @@ def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=
         os.replace(tmp, path)
         return new
     finally:
-        if os.path.exists(tmp):
+        if os.path.lexists(tmp):
             os.remove(tmp)
 
 
