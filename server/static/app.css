@@ -93,7 +93,7 @@ main { margin-left: var(--side-w); padding: 24px 24px 60px; display: grid; gap: 
 .tool svg { width: 21px; height: 21px; }
 .tool:hover:not(:disabled) { color: var(--accent); }
 .tool:disabled { opacity: .45; cursor: default; }
-.link { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+button.link, a.link { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 
 .bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
 .bar > i { display: block; height: 100%; width: 100%; background: var(--accent); transform-origin: left; transition: transform .6s linear; }
@@ -195,11 +195,6 @@ input.short, select.short { width: 150px; } .medium { width: 290px !important; }
 .field .stack { display: grid; gap: 6px; justify-items: start; }
 .field .stack > * { max-width: 100%; }
 .toggle { display: flex; align-items: center; gap: 10px; min-height: 36px; cursor: pointer; }
-.langs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.chip { display: inline-flex; align-items: center; gap: 2px; padding-left: 10px; background: var(--raise); border-radius: 4px; min-height: 32px; }
-.chip button { border: 0; background: none; cursor: pointer; width: 28px; height: 32px; display: grid; place-items: center; color: var(--dim); }
-.chip button:hover { color: var(--text); }
-.chip svg { width: 14px; height: 14px; }
 .log { font: 12.5px/1.6 ui-monospace, Consolas, monospace; padding: 12px 16px; display: grid; gap: 2px; }
 .log div { display: grid; grid-template-columns: 180px 64px minmax(0, 1fr); gap: 10px; }
 .log div span:last-child { overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -212,8 +207,22 @@ dialog > div { padding: 22px 24px; display: grid; gap: 18px; grid-template-colum
 dialog .x { position: absolute; right: 12px; top: 12px; }
 dialog h2 { font-size: 18px; padding-right: 40px; overflow-wrap: anywhere; }
 .tracks { display: grid; gap: 6px; }
-.tracks > label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 9px 12px; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
-.tracks > label:has(input:checked) { border-color: var(--accent); background: var(--picked); }
+.mark { border: 0; background: none; padding: 4px; cursor: pointer; color: var(--dim); display: inline-grid; place-items: center; vertical-align: middle; min-width: 30px; min-height: 30px; }
+.mark:hover { color: var(--accent); } .mark.on { color: var(--text); } .mark.on svg { fill: currentColor; }
+h1 .mark { margin: -4px 4px 0 -6px; } h1 .mark svg { width: 26px; height: 26px; }
+details.season > summary .mark svg { transform: none !important; } .markcell { width: 44px; padding-right: 0 !important; }
+.pickbar { position: sticky; top: calc(var(--head-h) + 72px); z-index: 8; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 4px; background: var(--raise); box-shadow: 0 4px 16px #0006; }
+.poster.picked { box-shadow: 0 0 0 3px var(--accent); } tr.picked > td { background: var(--picked); }
+.choices { display: grid; gap: 8px; } .choice { display: grid; gap: 2px; text-align: left; padding: 11px 14px; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: pointer; } .choice:hover { border-color: var(--accent); background: var(--raise); }
+.list-end { text-align: center; color: var(--dim); padding: 18px 0 6px; }
+.track { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; }
+.rank { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: 100%; max-width: 460px; } .tracks .rank { max-width: none; }
+.rank li { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 6px 4px 0; background: var(--card); border: 1px solid var(--line); border-radius: 4px; }
+.rank li:first-child { border-color: var(--accent); background: var(--picked); }
+.rank li.dragging { box-shadow: 0 6px 20px #0008; border-color: var(--accent); opacity: .92; }
+.grip { align-self: stretch; width: 38px; border: 0; background: none; color: var(--dim); cursor: grab; touch-action: none; display: grid; place-items: center; }
+.grip:hover { color: var(--text); } .grip svg { stroke-width: 3.2; stroke-linecap: round; } .dragging .grip { cursor: grabbing; }
+.place { min-width: 1.2em; color: var(--dim); }
 .tracks .t2 { color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
 #toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 50; max-width: min(380px, calc(100vw - 36px)); }
 .toast { padding: 11px 16px; border-radius: 4px; background: #e3e8eb; color: #14181b; box-shadow: 0 6px 24px #0007; }

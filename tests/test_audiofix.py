@@ -7,11 +7,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 for var in ("MEDIA_DIRS", "PREFERRED_LANGUAGES", "DRY_RUN", "SKIP_HARDLINKED", "PLEX_URL", "PLEX_TOKEN", "NOTIFY_URL",
-            "PLEX_PATH_MAP", "ARR_PATH_MAP", "INTERVAL_MINUTES", "WEBHOOK_REQUIRE_KEY"):
+            "FOLDER_LANGUAGES", "SAME_LANGUAGE", "COMMENTARY_LAST", "UNTAGGED_LANGUAGE", "PLEX_PATH_MAP", "ARR_PATH_MAP", "INTERVAL_MINUTES", "WEBHOOK_REQUIRE_KEY"):
     os.environ.pop(var, None)
 os.environ["MIN_FILE_AGE_MINUTES"] = "0"
 
-from server import auth, backup, config, connections, db, media  # noqa: E402
+from server import auth, backup, config, connections, db, media, services  # noqa: E402
 import server.engine as engine_module  # noqa: E402
 from server.engine import Engine  # noqa: E402
 import server.web as web  # noqa: E402
@@ -156,6 +156,64 @@ class Names(unittest.TestCase):
                          ["eng", "eng", "fre", "ger", "chi", "und", "spa", "xyz"])
 
 
+class Ranking(Case):
+    @staticmethod
+    def tracks(*specs):
+        """"eng:6:c" = English, 6 channels, commentary. The first is the default."""
+        out = []
+        for i, spec in enumerate(specs):
+            lang, channels, flag = (spec.split(":") + ["2", ""])[:3] if ":" in spec else (spec, "2", "")
+            out.append(dict(id=i, type="audio", lang=lang, channels=int(channels or 2), commentary=flag == "c", default=i == 0, title="", codec=""))
+        return out
+
+    def order(self, specs, ranking, **options):
+        status, audio = media.plan(self.tracks(*specs), ranking, **options)
+        return status if audio is None else [t["id"] for t in audio]
+
+    def test_order(self):
+        for specs, ranking, options, expected in (
+                (["fre", "jpn", "eng"], ["eng"], {}, [2, 0, 1]),
+                (["fre", "jpn", "eng"], ["eng", "jpn"], {}, [2, 1, 0]),
+                (["eng", "fre", "jpn"], ["eng", "jpn"], {}, [0, 2, 1]),
+                (["eng", "jpn", "fre"], ["eng", "jpn"], {}, "ok"),
+                (["eng", "fre"], ["spa", "eng"], {}, "ok"),
+                (["jpn", "fre"], ["eng"], {}, "no_preferred"),
+                (["eng:2:c", "jpn"], ["eng", "jpn"], {}, [1, 0]),
+                (["eng:2", "eng:6"], ["eng"], {}, "ok"),
+                (["eng:2", "eng:6"], ["eng"], dict(same="most"), [1, 0]),
+                (["eng:6", "eng:2", "eng:1:c"], ["eng"], dict(same="fewest"), [1, 0, 2]),
+                (["eng", "eng:2:c", "fre"], ["eng"], {}, "ok"),
+                (["eng", "eng:2:c", "fre"], ["eng"], dict(commentary_last=True), [0, 2, 1]),
+                (["jpn", "und"], ["eng"], {}, "no_preferred"),
+                (["jpn", "und"], ["eng"], dict(untagged="eng"), [1, 0]),
+                (["und", "eng"], ["eng"], dict(untagged="eng"), [1, 0])):
+            self.assertEqual(self.order(specs, ranking, **options), expected, (specs, ranking, options))
+
+    def test_title_beats_folder_beats_default(self):
+        anime = self.file("anime")
+        self.assertEqual(config.save(dict(preferred_languages=["eng"], folder_languages={anime: ["original", "ja", "eng"], self.file("x"): []})), {})
+        self.assertEqual(config.get("folder_languages"), {anime: ["original", "jpn", "eng"]})
+        rules = config.Rules()
+        self.assertEqual(rules.ranking(self.file("movies", "a.mkv")), ["eng"])
+        self.assertEqual(rules.ranking(self.file("anime", "a.mkv")), ["jpn", "eng"])
+        self.assertEqual(rules.ranking(self.file("anime", "a.mkv"), original="kor"), ["kor", "jpn", "eng"])
+        self.assertEqual(rules.ranking(self.file("anime2", "a.mkv")), ["eng"])
+        self.assertEqual(rules.ranking(self.file("anime", "a.mkv"), '["fre"]'), ["fre"])
+        self.assertIn("folder_languages", config.save(dict(folder_languages={anime: ["klingon"]})))
+        self.assertIn("folder_languages", config.save(dict(folder_languages=[])))
+        with mock.patch.dict(os.environ, FOLDER_LANGUAGES="/a=jpn, eng; /b=original"):
+            db.run("DELETE FROM settings")
+            self.assertEqual(config.get("folder_languages"), {"/a": ["jpn", "eng"], "/b": ["original"]})
+
+    def test_whole_ranking_is_written(self):
+        p = make(self.file("movies", "A", "a.mkv"), ["fre", "ger", "jpn", "eng"])
+        self.scan(dry_run=False, preferred_languages=["eng", "jpn"])
+        self.drain()
+        self.assertEqual((langs(p), self.status(p)), ("eng/jpn/fre/ger", "ok"))
+        self.engine.run_scan()
+        self.assertEqual(db.value("SELECT COUNT(*) FROM jobs WHERE state='queued'"), 0)
+
+
 class Scanning(Case):
     def test_dry_run_then_fix(self):
         p = make(self.file("movies", "Heat (1995)", "Heat.mkv"), ["jpn", "eng"])
@@ -293,7 +351,7 @@ class Security(Case):
         for rule in web.app.url_map.iter_rules():
             if rule.endpoint in web.PUBLIC:
                 continue
-            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1").replace("<int:cid>", "1").replace("<name>", "scan")
+            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1").replace("<int:cid>", "1").replace("<int:sid>", "1").replace("<name>", "scan")
             for method in rule.methods - {"HEAD", "OPTIONS"}:
                 self.assertEqual(c.open(url, method=method, json={}).status_code, 401, f"{method} {url}")
 
@@ -628,6 +686,304 @@ class SystemPages(Case):
         c = self.client()
         self.assertEqual(c.post("/api/account", json=dict(current=PASSWORD, username="sam")).json, {"user": "sam"})
         self.assertEqual(c.get("/api/session").json["user"], "sam")
+
+
+class FakeApp:
+    """Answers like another app: {"GET /path": data or callable}. Keeps what it was asked."""
+    def __init__(self, case, header, value, answers):
+        self.seen = seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(s):
+                data = s.rfile.read(int(s.headers.get("Content-Length") or 0))
+                seen.append((f"{s.command} {s.path}", json.loads(data) if data else None))
+                found = next((v for k, v in answers.items() if f"{s.command} {s.path}".startswith(k)), None)
+                good = s.headers.get(header) == value
+                s.send_response(200 if good and found is not None else 404 if good else 401)
+                s.end_headers()
+                if good and found is not None:
+                    s.wfile.write(found if isinstance(found, bytes) else json.dumps(found).encode())
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(s, *a):
+                pass
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        case.addCleanup(srv.server_close)
+        case.addCleanup(srv.shutdown)
+        self.url = f"http://127.0.0.1:{srv.server_port}"
+
+    def asked(self, start):
+        return [x for x in self.seen if x[0].startswith(start)]
+
+
+JPEG = b"\xff\xd8\xff" + b"0" * 50
+
+
+class Services(Case):
+    def add(self, kind, app, **more):
+        return services.save(dict(type=kind, name=kind.title(), url=app.url, api_key="k3y", **more))
+
+    def sonarr(self, folder, files=(), history=(), **more):
+        return FakeApp(self, "X-Api-Key", "k3y", {
+            "GET /api/v3/system/status": dict(appName="Sonarr", version="4.0"),
+            "GET /api/v3/series": [dict(id=7, path=folder, tvdbId=70, tmdbId=71, originalLanguage=dict(id=8, name="Japanese")), dict(id=8, path=None)],
+            "GET /api/v3/episodefile?seriesId=7": [dict(id=i, path=p) for i, p in files],
+            "GET /api/v3/episode?episodeFileId=": [dict(id=501)], "GET /api/v3/history/series?seriesId=7": list(history),
+            "GET /api/v3/config/downloadclient": dict(autoRedownloadFailed=False), "DELETE /api/v3/episodefile/": {},
+            "POST /api/v3/history/failed/": {}, "POST /api/v3/command": dict(id=1), **more})
+
+    def test_original_language_from_sonarr(self):
+        p = make(self.file("tv", "Friends", "Season 01", "Friends S01E01.mkv"), ["eng", "jpn"])
+        app = self.sonarr("/tv/Friends/")
+        self.add("sonarr", app, path_map=[f"{self.file('tv')}:/tv"])
+        self.scan(dry_run=False, preferred_languages=["original", "eng"])
+        self.assertEqual(self.status(p), "ok")  # not known yet
+        self.engine.sync_services()
+        self.assertEqual(db.one("SELECT original, tvdb, tmdb FROM titles"), dict(original="jpn", tvdb=70, tmdb=71))
+        self.assertEqual(self.status(p), "needs_fix")
+        self.drain()
+        self.assertEqual(langs(p), "jpn/eng")
+        self.assertEqual(app.asked("POST /api/v3/command"), [("POST /api/v3/command", dict(name="RescanSeries", seriesId=7))])
+        lookups = len(app.asked("GET /api/v3/series"))
+        self.engine.sync_services()
+        self.assertEqual(len(app.asked("GET /api/v3/series")), lookups)  # once an hour is enough
+
+    def test_jellyfin_and_emby(self):
+        for kind, header, value in (("jellyfin", "Authorization", 'MediaBrowser Client="plex-audiofix", Token="k3y"'), ("emby", "X-Emby-Token", "k3y")):
+            movie = make(self.file(kind, "A (2001)", "a.mkv"), ["jpn", "eng"])
+            make(self.file(kind, "Friends", "Season 01", "Friends S01E01.mkv"), ["eng"])
+            app = FakeApp(self, header, value, {
+                "GET /System/Info": dict(ServerName="Home", Version="10.11", ProductName="Jellyfin Server" if kind == "jellyfin" else "Emby Server"),
+                "GET /Items?": dict(Items=[
+                    dict(Id="ab12", Type="Movie", Path=f"/m/A (2001)/a.mkv", ImageTags=dict(Primary="t1"), ProviderIds=dict(Tmdb="603")),
+                    dict(Id="cd34", Type="Series", Path="/m/Friends", ImageTags=dict(Primary="t2"), ProviderIds=dict(Tvdb="9")),
+                    dict(Id="../../etc", Type="Series", Path="/m/Evil", ImageTags=dict(Primary="t2")), dict(Id="5", Path=None)]),
+                "GET /Items/ab12/Images/Primary?": JPEG, "POST /Library/Media/Updated": b""})
+            mapped = [f"{self.file(kind)}:/m"]
+            c = self.client()
+            data = dict(type=kind, name=kind.title(), url=app.url, api_key="k3y", path_map=mapped)
+            self.assertIn("Home", c.post("/api/services/test", json=data).json["message"])
+            self.assertEqual(c.post("/api/services/test", json={**data, "type": "emby" if kind == "jellyfin" else "jellyfin"}).status_code, 400)
+            self.assertEqual(c.post("/api/services", json=data).status_code, 200)
+            self.scan(dry_run=False)
+            self.engine.sync_services()
+            t = db.one("SELECT * FROM titles WHERE path=?", self.file(kind, "A (2001)"))
+            self.assertEqual(t["tmdb"], 603)
+            self.assertEqual(c.get(f"/api/titles/{t['id']}/poster").data, JPEG)
+            self.assertTrue(db.value("SELECT art FROM titles WHERE path=?", self.file(kind, "Friends")).endswith(":cd34:t2"))
+            self.drain()
+            self.assertEqual(app.asked("POST"), [("POST /Library/Media/Updated", dict(Updates=[dict(Path="/m/A (2001)/a.mkv", UpdateType="Modified")]))])
+            self.assertEqual(langs(movie), "eng/jpn")
+            sid = db.value("SELECT id FROM services WHERE type=?", kind)
+            self.assertEqual(c.delete(f"/api/services/{sid}").status_code, 200)
+            self.assertIsNone(db.value("SELECT art FROM titles WHERE id=?", t["id"]))
+
+    def test_requested_titles_go_first(self):
+        for name in ("A", "B {tmdb-5}", "C [tmdbid-6]"):
+            make(self.file("movies", name, "x.mkv"), ["jpn", "eng"])
+        app = FakeApp(self, "X-Api-Key", "k3y", {"GET /api/v1/auth/me": dict(id=1), "GET /api/v1/request?take=100&skip=0&": dict(results=[
+            dict(type="movie", status=2, media=dict(tmdbId=5), requestedBy=dict(displayName="Sam")),
+            dict(type="movie", status=3, media=dict(tmdbId=6), requestedBy=dict(displayName="Declined")),
+            dict(type="tv", status=2, media=dict(tmdbId=6), requestedBy=dict(displayName="Not a movie"))])})
+        self.add("seerr", app)
+        self.scan()
+        self.engine.sync_services()
+        self.assertEqual({t["name"]: t["requested_by"] for t in db.rows("SELECT * FROM titles")}, {"A": None, "B": "Sam", "C": None})
+        self.scan(dry_run=False)
+        self.assertEqual(db.value("SELECT label FROM jobs ORDER BY priority DESC, id LIMIT 1"), "B")
+        services.delete(1)
+        self.assertEqual(db.value("SELECT COUNT(*) FROM titles WHERE requested_by IS NOT NULL"), 0)
+
+    def test_keys_stay_safe(self):
+        app, c = self.sonarr(self.root), self.client()
+        data = dict(type="sonarr", name="Sonarr", url=app.url, api_key="k3y")
+        self.assertIn("Connected to Sonarr 4.0", c.post("/api/services/test", json=data).json["message"])
+        self.assertEqual(c.post("/api/services/test", json={**data, "type": "radarr"}).status_code, 400)
+        self.assertIn("rejected", c.post("/api/services/test", json={**data, "api_key": "wrong"}).json["error"])
+        self.assertEqual(c.post("/api/services", json=data).status_code, 200)
+        self.assertNotIn("k3y", c.get("/api/services").text)
+        edit = {**data, "api_key": "", "name": "TV"}
+        self.assertEqual(c.put("/api/services/1", json=edit).status_code, 200)
+        for path, method in (("/api/services/1", "put"), ("/api/services/1/test", "post")):  # never to another address
+            self.assertEqual(getattr(c, method)(path, json={**edit, "url": "http://evil.example"}).status_code, 400)
+        self.assertEqual(services.get(1)["api_key"], "k3y")
+        for bad in (dict(type="x"), dict(url="file:///etc"), dict(api_key="a\nb"), dict(api_key=""), dict(name=""), dict(path_map=["x"]), dict(type=["sonarr"])):
+            self.assertEqual(c.post("/api/services", json={**data, **bad}).status_code, 400, bad)
+        self.assertEqual(web.app.test_client().get("/api/services").status_code, 401)
+
+    def test_a_dead_service_stops_nothing(self):
+        p = make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
+        services.save(dict(type="radarr", name="Radarr", url="http://127.0.0.1:9", api_key="k"))
+        self.engine.sync_services()
+        self.assertIn("Radarr", self.client().get("/api/system").json["health"][0]["message"] + str(self.engine.service_errors))
+        self.scan(dry_run=False)
+        self.drain()
+        self.assertEqual(langs(p), "eng/jpn")
+
+
+class BrokenFiles(Case):
+    add, sonarr = Services.add, Services.sonarr
+
+    def broken(self, text=b""):
+        p = self.file("tv", "Friends", "Season 01", "Friends S01E01.mkv")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(text)
+        self.scan()
+        self.assertEqual(self.status(p), "error")
+        return p, db.value("SELECT id FROM media WHERE path=?", p)
+
+    def check(self, fid):
+        self.engine.check(fid)
+        self.engine.run_check(self.engine.to_check.get_nowait())
+        return self.engine.checks.get(fid)
+
+    def test_reasons(self):
+        p, fid = self.broken()
+        self.assertEqual(self.check(fid)["kind"], "empty")
+        with open(p, "wb") as f:
+            f.write(b"not a video" * 99)
+        self.assertEqual(self.check(fid)["kind"], "damaged")
+        os.remove(p)
+        self.assertEqual(self.check(fid)["kind"], "missing")
+        os.rename(self.root, self.root + "-away")  # a share that isn't mounted is no reason to replace anything
+        os.makedirs(self.root)
+        self.assertEqual((self.check(fid)["kind"], self.engine.checks[fid]["replaceable"]), ("unavailable", False))
+        os.rmdir(self.root)
+        os.rename(self.root + "-away", self.root)
+        make(p, ["jpn", "eng"], seconds=20)
+        good = open(p, "rb").read()
+        with open(p, "wb") as f:
+            f.write(good[:len(good) // 2])
+        found = self.check(fid)
+        self.assertEqual((found["kind"], found["deep"]), ("damaged", True), found)
+        with open(p, "wb") as f:
+            f.write(good)
+        self.assertIsNone(self.check(fid)["kind"])
+        self.assertEqual(self.status(p), "needs_fix")  # back to normal
+        if os.geteuid():
+            os.chmod(p, 0)
+            self.assertEqual(self.check(fid)["kind"], "permission")
+            self.assertFalse(self.engine.checks[fid]["replaceable"])
+
+    def history(self, *episodes):
+        return [dict(id=90 + e, episodeId=e, eventType="grabbed", downloadId="D") for e in episodes] + [
+            dict(id=80, episodeId=501, eventType="downloadFolderImported", downloadId="D", data=dict(fileId="33"))]
+
+    def test_redownload(self):
+        p, fid = self.broken()
+        app = self.sonarr("/tv/Friends", [(32, "/tv/Friends/Season 01/Friends S01E02.mkv"), (33, "/tv/Friends/Season 01/Friends S01E01.mkv")], self.history(501))
+        self.add("sonarr", app, path_map=[f"{self.file('tv')}:/tv"])
+        c = self.client()
+        r = c.post(f"/api/files/{fid}/redownload", json={})
+        self.assertEqual(r.json, {"message": "Sonarr is looking for a new copy."})
+        self.assertEqual([x for x in app.seen if not x[0].startswith("GET")], [
+            ("DELETE /api/v3/episodefile/33", None), ("POST /api/v3/history/failed/591", {}),
+            ("POST /api/v3/command", dict(name="EpisodeSearch", episodeIds=[501]))])
+        self.assertIsNone(self.status(p))
+        self.assertEqual(c.get("/api/history").json["items"][0]["state"], "replaced")
+
+    def test_season_pack_is_not_failed(self):
+        _, fid = self.broken()
+        app = self.sonarr(self.file("tv", "Friends"), [(33, self.file("tv", "Friends", "Season 01", "Friends S01E01.mkv"))], self.history(501, 502))
+        self.add("sonarr", app)
+        self.engine.redownload(fid)
+        self.assertEqual([x[0] for x in app.seen if not x[0].startswith("GET")], ["DELETE /api/v3/episodefile/33", "POST /api/v3/command"])
+
+    def test_nothing_is_deleted_without_good_reason(self):
+        p, fid = self.broken()
+        c = self.client()
+        self.assertIn("Connect Sonarr", c.post(f"/api/files/{fid}/redownload", json={}).json["error"])
+        app = self.sonarr(self.file("tv", "Friends"), [(33, self.file("tv", "Friends", "Season 01", "another.mkv"))])
+        self.add("sonarr", app)
+        self.assertIn("manage this file", c.post(f"/api/files/{fid}/redownload", json={}).json["error"])
+        make(p, ["jpn", "eng"])  # healthy again, though the library still says error
+        self.assertIn("can be read", c.post(f"/api/files/{fid}/redownload", json={}).json["error"])
+        self.assertEqual([x for x in app.seen if not x[0].startswith("GET")], [])
+        self.assertEqual(web.app.test_client().post(f"/api/files/{fid}/redownload", headers={"X-Requested-With": "audiofix"}).status_code, 401)
+
+
+class Library(Case):
+    def test_filter_counts_match_the_lists(self):
+        for e in range(1, 5):
+            make(self.file("tv", "Course", "Season 01", f"Course S01E0{e}.mkv"), ["und", "fre"])
+        for n in "ABC":
+            make(self.file("movies", n, "x.mkv"), ["jpn", "eng"] if n == "A" else ["eng"])
+        self.scan()
+        c = self.client()
+        r = c.get("/api/titles").json
+        self.assertEqual((r["total"], r["filters"]["all"], r["filters"]["no_preferred"]), (4, dict(titles=4, files=7), dict(titles=1, files=4)))
+        for query in ("", "&kind=movie", "&q=Course", "&q=x.mkv"):
+            filters = c.get("/api/titles?" + query).json["filters"]
+            for f in web.FILTERS:
+                self.assertEqual(c.get(f"/api/titles?filter={f}{query}").json["total"], filters[f]["titles"], f + query)
+        pages = [c.get(f"/api/titles?size=3&page={p}").json["items"] for p in (1, 2, 3)]
+        self.assertEqual([len(p) for p in pages], [3, 1, 0])
+        self.assertEqual(len({t["id"] for p in pages for t in p}), 4)
+
+    def test_unknown_language_is_set_by_hand(self):
+        a, b, two = (make(self.file("tv", "Course", "Season 01", f"Course S01E0{i + 1}.{x}"), l) for i, (x, l) in enumerate((("mkv", ["fre", "und"]), ("mp4", ["und"]), ("mkv", ["und", "und"]))))
+        self.scan()
+        c = self.client()
+        tid, fid = db.value("SELECT id FROM titles"), db.value("SELECT id FROM media WHERE path=?", a)
+        ids = [t["id"] for t in media.probe(a)["tracks"] if t["type"] == "audio"]
+        self.assertEqual(c.post(f"/api/files/{fid}/plan", json=dict(languages={str(ids[1]): "eng"})).json["order"], ids[::-1])
+        self.assertEqual(c.post(f"/api/titles/{tid}/language", json=dict(language="klingon")).status_code, 400)
+        self.assertEqual(c.post(f"/api/titles/{tid}/language", json=dict(language="eng")).json, {"queued": 2})
+        self.drain()
+        self.assertEqual([langs(p) for p in (a, b, two)], ["eng/fre", "eng", "und/und"])
+        self.assertEqual([self.status(p) for p in (a, b)], ["ok", "single_audio"])
+
+    def test_monitoring(self):
+        ep = lambda s, e, extra="": make(self.file("tv", "Friends", f"Season 0{s}", f"Friends S0{s}E0{e}{extra}.mkv"), ["jpn", "eng"])
+        files = [ep(1, 1), ep(1, 2), ep(2, 1)]
+        self.scan(dry_run=False)
+        c = self.client()
+        tid = db.value("SELECT id FROM titles")
+        on = lambda: {os.path.basename(m["path"])[8:14]: m["monitored"] for m in db.rows("SELECT path, monitored FROM media ORDER BY path")}
+        queued = lambda: db.value("SELECT COUNT(*) FROM jobs WHERE state='queued'")
+        self.assertEqual(c.patch(f"/api/titles/{tid}", json=dict(season=1, season_monitored=False)).status_code, 200)
+        self.assertEqual((on(), queued()), ({"S01E01": 0, "S01E02": 0, "S02E01": 1}, 1))
+        ep(1, 3), ep(2, 2)
+        self.engine.run_scan()
+        self.assertEqual((on()["S01E03"], on()["S02E02"]), (0, 1))  # new episodes follow their season
+        upgrade = db.value("SELECT id FROM media WHERE path=?", files[2])
+        c.patch(f"/api/files/{upgrade}", json=dict(monitored=False))
+        os.remove(files[2])
+        new = ep(2, 1, " 1080p")
+        self.engine.look(new, "webhook")
+        self.assertEqual(db.value("SELECT monitored FROM media WHERE path=?", new), 0)  # an upgrade keeps the choice
+        for which, now, later in (("all", 1, 1), ("future", 0, 1), ("none", 0, 0)):
+            self.assertEqual(c.patch(f"/api/titles/{tid}", json=dict(episodes=which)).status_code, 200)
+            self.assertEqual(set(on().values()), {now})
+            p = ep(1, 9)
+            self.engine.look(p, "webhook")
+            self.assertEqual(db.value("SELECT monitored FROM media WHERE path=?", p), later, which)
+            os.remove(p)
+            db.run("DELETE FROM jobs")
+            db.run("DELETE FROM media WHERE path=?", p)
+        c.patch(f"/api/titles/{tid}", json=dict(episodes="all"))
+        self.assertGreater(queued(), 0)
+        self.assertEqual(c.patch("/api/titles", json=dict(ids=[tid], monitored=False)).status_code, 200)
+        self.assertEqual(queued(), 0)
+        self.assertEqual(c.patch("/api/titles", json=dict(ids=["x"], monitored=False)).status_code, 400)
+        config.save(dict(monitor_new=False))
+        q = make(self.file("movies", "New", "n.mkv"), ["jpn", "eng"])
+        self.engine.look(q, "webhook")
+        self.assertEqual((self.status(q), queued()), ("needs_fix", 0))
+
+    def test_upgrade_from_2_2(self):
+        path = os.path.join(self.dir, "config", "old.db")
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE titles(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, year INTEGER, kind TEXT NOT NULL, languages TEXT, "
+                  "monitored INTEGER NOT NULL DEFAULT 1, art TEXT, added REAL)")
+        c.execute("INSERT INTO titles(path, name, kind, languages) VALUES('/x', 'X', 'movie', '[\"jpn\"]')")
+        c.commit()
+        c.close()
+        db.init(path)
+        db.init(path)
+        self.assertEqual(db.one("SELECT languages, original, seasons_off FROM titles"), dict(languages='["jpn"]', original=None, seasons_off=None))
 
 
 class SecretsStayHome(Case):
