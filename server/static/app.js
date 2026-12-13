@@ -24,6 +24,8 @@ const ICONS = {
   search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l5 5", scan: "M20 11a8 8 0 0 0-14-4L3 10M3 4v6h6M4 13a8 8 0 0 0 14 4l3-3M21 20v-6h-6",
   x: "M6 6l12 12M18 6L6 18", menu: "M4 6h16M4 12h16M4 18h16", chevron: "M9 6l6 6-6 6", left: "M15 6l-6 6 6 6",
   pause: "M8 5v14M16 5v14", play: "M7 4l13 8-13 8z", out: "M10 4H4v16h6M15 8l4 4-4 4M19 12H9",
+  save: "M5 3h11l3 3v15H5zM8 3v5h7V3M8 21v-7h8v7", plus: "M12 5v14M5 12h14", folder: "M3 6h6l2 2h10v11H3z", copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  download: "M12 4v11M7 11l5 5 5-5M4 20h16", wrench: "M14 6a4 4 0 0 0-5 5l-6 6 3 3 6-6a4 4 0 0 0 5-5l-3 3-3-3z",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z", list: "M4 6h16M4 12h16M4 18h16",
 };
 function icon(name) {
@@ -50,11 +52,12 @@ function duration(s) {
 }
 function ago(t) {
   if (!t) return "never";
+  if (!prefs.relative) return when(t);
   const s = Date.now() / 1000 - t;
   if (s < 45) return "just now";
   return s < 86400 ? `${duration(Math.max(s, 60))} ago` : new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
-const when = (t) => (t ? new Date(t * 1000).toLocaleString() : "");
+const when = (t) => (t ? new Date(t * 1000).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: prefs.hour12 }) : "");
 const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
 function toast(text, bad) {
@@ -105,6 +108,15 @@ function dialog(content) {
   return d;
 }
 
+// A dialog with a title bar and a button row, like the ones in Sonarr.
+function modal(title, body, buttons) {
+  const d = dialog([h("h2", {}, title), h("div", { class: "modal-body" }, body), h("div", { class: "modal-foot" }, buttons)]);
+  return d;
+}
+
+// A toolbar button: icon above a short label.
+const tool = (ic, label, onclick, props) => h("button", { class: "tool", onclick: act(onclick), ...props }, icon(ic), h("span", {}, label));
+
 function confirmDialog(title, text, action, danger) {
   return new Promise((resolve) => {
     let answer = false;
@@ -117,7 +129,8 @@ function confirmDialog(title, text, action, danger) {
 
 // ---- state ----
 
-let user = null, status = null, view = null, languages = {}, pollTimer = null, signature = "", renderId = 0;
+const prefs = { relative: true, hour12: true };
+let user = null, status = null, view = null, languages = {}, pollTimer = null, signature = "", renderId = 0, shownHash = "";
 const root = document.getElementById("app");
 const openSeasons = new Set();
 
@@ -191,11 +204,13 @@ function gate(setup, minPassword) {
 // ---- frame ----
 
 const NAV = [
-  ["library", "Library", "library"], ["library?kind=movie", "Movies"], ["library?kind=show", "TV shows"],
-  ["queue", "Activity", "activity"], ["queue", "Queue"], ["history", "History"],
-  ["settings", "Settings", "settings"], ["system", "System", "system"], ["system", "Status"], ["logs", "Logs"],
+  ["library", "Library", "library", [["library?kind=movie", "Movies"], ["library?kind=show", "TV Shows"]]],
+  ["queue", "Activity", "activity", [["queue", "Queue"], ["history", "History"]]],
+  ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
+  ["system/status", "System", "system", [["system/status", "Status"], ["system/tasks", "Tasks"], ["system/backup", "Backup"], ["system/logs", "Logs"]]],
 ];
-let side, nowPanel, main, queueBadge, healthBadge;
+const SECTION = { library: 0, title: 0, queue: 1, history: 1, settings: 2, system: 3 };
+let side, nowPanel, main, toolbar, queueBadge, healthBadge;
 
 function frame() {
   nowPanel = h("div", { class: "now" });
@@ -203,15 +218,15 @@ function frame() {
   healthBadge = h("span", { class: "badge alert num", hidden: true });
   side = h("aside", { class: "side", onclick: (e) => e.target.closest("a") && side.classList.remove("open") },
     h("a", { class: "brand", href: "#/library" }, h("img", { src: "static/icon.svg", alt: "" }), "plex-audiofix"),
-    h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic]) => h("a", { href: "#/" + to, class: ic ? "" : "sub" }, ic && icon(ic), label,
-      to === "queue" && ic && queueBadge, to === "system" && ic && healthBadge))),
+    h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic, subs]) => h("div", { class: "group" }, h("a", { href: "#/" + to }, icon(ic), label, ic === "activity" && queueBadge, ic === "system" && healthBadge),
+      h("div", { class: "subs" }, subs.map(([sub, name]) => h("a", { href: "#/" + sub, class: "sub" }, name)))))),
     nowPanel);
   main = h("main", {});
+  toolbar = h("div", { class: "toolbar", role: "toolbar", "aria-label": "Page actions" });
   root.replaceChildren(side, h("header", { class: "head" },
     h("button", { class: "btn plain menu", "aria-label": "Menu", onclick: (e) => { e.stopPropagation(); side.classList.toggle("open"); } }, icon("menu")),
     searchBox(), h("span", { class: "grow" }),
-    h("button", { class: "btn plain", title: "Look for new and changed files", onclick: act(async () => { await api("scan", "POST", {}); toast("Scan started"); poll(); }) }, icon("scan"), h("span", {}, "Scan library")),
-    h("button", { class: "btn plain", title: `Signed in as ${user}`, "aria-label": "Sign out", onclick: act(async () => { await api("logout", "POST", {}); user = null; boot(); }) }, icon("out"))), main);
+    h("button", { class: "btn plain", title: `Signed in as ${user}`, "aria-label": "Sign out", onclick: act(async () => { await api("logout", "POST", {}); user = null; boot(); }) }, icon("out"))), toolbar, main);
   main.addEventListener("click", () => side.classList.remove("open"));
 }
 
@@ -280,10 +295,10 @@ function showNow() {
   healthBadge.hidden = !status.health;
   healthBadge.textContent = status.health;
   nowPanel.replaceChildren(...(c ? [
-    h("span", { class: "dim" }, c.phase), h("a", { class: "label", href: "#/queue", title: c.path }, c.label), bar(fraction(c)),
+    h("span", { class: "dim" }, c.phase), h("a", { class: "what", href: "#/queue", title: c.path }, c.label), bar(fraction(c)),
     h("span", { class: "dim num" }, `${Math.round(fraction(c) * 100)}%`, c.eta != null && c.phase === "Remuxing" ? `, ${duration(c.eta)} left` : "")]
-    : scan.running ? [h("span", { class: "label" }, "Scanning library"), bar(scan.total ? scan.done / scan.total : 0), h("span", { class: "dim num" }, scan.total ? `${scan.done.toLocaleString()} of ${scan.total.toLocaleString()} files` : "Finding files")]
-      : [h("span", { class: "label" }, paused ? "Queue paused" : "Idle"), h("span", { class: "dim" }, `Last scan ${ago(scan.last)}`)]));
+    : scan.running ? [h("span", { class: "what" }, "Scanning library"), bar(scan.total ? scan.done / scan.total : 0), h("span", { class: "dim num" }, scan.total ? `${scan.done.toLocaleString()} of ${scan.total.toLocaleString()} files` : "Finding files")]
+      : [h("span", { class: "what" }, paused ? "Queue paused" : "Idle"), h("span", { class: "dim" }, `Last scan ${ago(scan.last)}`)]));
 }
 
 // ---- library ----
@@ -325,7 +340,7 @@ async function libraryView(_, p) {
   const r = await api("titles?" + new URLSearchParams(p));
   const go = (change) => { location.hash = url("library", { ...p, page: "", ...change }); };
   const c = status.counts, asTable = localStorage.view === "table";
-  const heading = p.q ? `Results for "${p.q}"` : p.kind === "movie" ? "Movies" : p.kind === "show" ? "TV shows" : "Library";
+  const heading = p.q ? `Results for "${p.q}"` : p.kind === "movie" ? "Movies" : p.kind === "show" ? "TV Shows" : "Library";
   const shown = FILTERS.filter(([k]) => !k || k === p.filter || k === "needs_fix" || k === "fixed" || (k === "unmonitored" ? false : c[k]));
   const body = !r.items.length ? emptyLibrary(p, go) : asTable ? h("div", { class: "scroll" }, h("table", {},
     h("thead", {}, h("tr", {}, ["Title", "Year", "Type", "Files", "Status"].map((x) => h("th", {}, x)))),
@@ -335,13 +350,16 @@ async function libraryView(_, p) {
     : h("div", { class: "posters" }, r.items.map((t) => h("a", { class: "poster" + (t.monitored ? "" : " off"), href: `#/title/${t.id}` }, poster(t), split(t),
       h("div", { class: "meta" }, h("div", { class: "name", title: t.name }, t.name), h("div", { class: "sub" }, [t.year, titleSummary(t)].filter(Boolean).join(", "))))));
   return {
-    live: true, nodes: [
+    live: true, title: heading, tools: [
+      tool("scan", "Scan Library", async () => { await api("tasks/scan", "POST", {}); toast("Scan started"); poll(); }),
+      c.needs_fix > 0 && status.dry_run && tool("wrench", `Fix All (${c.needs_fix})`, () => turnOffDryRun()), h("span", { class: "grow" }),
+      tool(asTable ? "grid" : "list", asTable ? "Posters" : "Table", () => { localStorage.view = asTable ? "posters" : "table"; render(true); }),
+      h("select", { class: "short", "aria-label": "Sort by", onchange: (e) => go({ sort: e.target.value }) }, [["name", "Name"], ["added", "Recently Added"], ["attention", "Needs Attention"]].map(([v, l]) => h("option", { value: v, selected: (p.sort || "name") === v }, l)))],
+    nodes: [
       status.dry_run && c.total > 0 && h("div", { class: "notice" }, h("span", { class: "grow" },
         c.needs_fix ? `Dry run is on. ${plural(c.needs_fix, "file")} would be fixed; nothing is changed until you turn it off or fix a file yourself.` : "Dry run is on, so new files won't be fixed automatically."),
       h("button", { class: "btn", onclick: act(() => turnOffDryRun()) }, "Turn off dry run")),
-      h("div", { class: "row" }, h("h1", { class: "grow" }, heading),
-        h("select", { "aria-label": "Sort by", onchange: (e) => go({ sort: e.target.value }) }, [["name", "Name"], ["added", "Recently added"], ["attention", "Needs attention"]].map(([v, l]) => h("option", { value: v, selected: (p.sort || "name") === v }, l))),
-        h("button", { class: "btn", "aria-label": asTable ? "Show posters" : "Show table", title: asTable ? "Show posters" : "Show table", onclick: () => { localStorage.view = asTable ? "posters" : "table"; render(); } }, icon(asTable ? "grid" : "list"))),
+      p.q && h("h1", {}, heading),
       h("div", { class: "filters" }, shown.map(([k, l]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => go({ filter: k }) }, l, k && k !== "unmonitored" && h("span", { class: "num" }, ` ${c[k].toLocaleString()}`)))),
       body, pager(r, (page) => { go({ page }); scrollTo(0, 0); })],
   };
@@ -352,7 +370,7 @@ function emptyLibrary(p, go) {
       h("button", { class: "btn", onclick: () => go({ q: "", filter: "", kind: "" }) }, "Show the whole library"));
   }
   return status.scan.running ? h("div", { class: "empty" }, h("h2", {}, "Reading your library"), h("p", {}, "Titles appear here as they are found."))
-    : h("div", { class: "empty" }, h("h2", {}, "No media found"), h("p", {}, "Check that Media folders points at your library inside the container, then scan again."), h("a", { class: "btn primary", href: "#/settings" }, "Open settings"));
+    : h("div", { class: "empty" }, h("h2", {}, "No media found"), h("p", {}, "Check that a root folder points at your library inside the container, then scan again."), h("a", { class: "btn primary", href: "#/settings/mediamanagement" }, "Open settings"));
 }
 async function turnOffDryRun() {
   const n = status.counts.needs_fix;
@@ -382,17 +400,17 @@ async function titleView(id) {
       h("td", {}, h("button", { class: "btn plain name", style: { whiteSpace: "normal", textAlign: "left", padding: "0", minHeight: "0" }, onclick: (e) => { e.stopPropagation(); fileDialog(f.id); } }, f.episode != null ? h("b", { class: "num" }, `${f.episode}.`) : null, f.name)),
       h("td", {}, lane(f.tracks, preferred)), h("td", {}, statusTag(f)), h("td", { class: "right num nowrap" }, bytes(f.size)))))));
   return {
-    live: true, title: t.name, nodes: [
+    live: true, title: t.name, tools: [
+      tool("scan", "Scan Again", async () => { await api(`titles/${id}/scan`, "POST", {}); toast("Reading files again"); poll(); }),
+      todo > 0 && tool("wrench", `Fix ${plural(todo, "File")}`, async () => {
+        if (await confirmDialog(`Fix ${plural(todo, "File")}`, `The preferred audio track will be moved to the front. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(`${plural(r.queued, "file")} queued`); await poll(); render(true); }
+      })],
+    nodes: [
       h("div", { class: "hero" }, poster(t), h("div", { class: "info" },
         h("div", {}, h("h1", {}, t.name, " ", h("span", { class: "dim" }, t.year || "")), h("p", { class: "path" }, t.path)),
         h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: !!t.monitored, onchange: act((e) => patch({ monitored: e.target.checked }, e.target.checked ? "Monitoring on" : "Monitoring off")) }), "Monitored: fix files here automatically"),
         h("div", { class: "langs" }, h("span", { class: "dim" }, "Preferred audio"), languagePicker(preferred, (l) => patch({ languages: l }, "Language saved").catch((e) => toast(e.message, true))),
-          t.languages ? h("button", { class: "btn plain", onclick: act(() => patch({ languages: null }, "Using the library default")) }, "Use library default") : h("span", { class: "dim" }, "(library default)")),
-        h("div", { class: "row" },
-          todo > 0 && h("button", { class: "btn primary", onclick: act(async () => {
-            if (await confirmDialog(`Fix ${plural(todo, "file")}?`, `The preferred audio track will be moved to the front. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(`${plural(r.queued, "file")} queued`); await poll(); render(true); }
-          }) }, `Fix ${plural(todo, "file")}`),
-          h("button", { class: "btn", onclick: act(async () => { await api(`titles/${id}/scan`, "POST", {}); toast("Reading files again"); poll(); }) }, icon("scan"), "Scan again")))),
+          t.languages ? h("button", { class: "btn plain", onclick: act(() => patch({ languages: null }, "Using the library default")) }, "Use library default") : h("span", { class: "dim" }, "(library default)")))),
       ...[...seasons].map(([s, files]) => {
         if (t.kind !== "show") return table(files);
         const key = `${id}/${s}`, good = files.filter((f) => ["ok", "single_audio", "manual"].includes(f.status)).length;
@@ -495,9 +513,7 @@ async function queueView(_, p) {
   };
   draw(status);
   return {
-    live: true, onStatus: draw, nodes: [
-      h("div", { class: "row" }, h("h1", { class: "grow" }, "Queue"),
-        h("button", { class: "btn", onclick: act(async () => { await api("queue/pause", "POST", { paused: !status.paused }); await poll(); render(true); }) }, icon(status.paused ? "play" : "pause"), status.paused ? "Resume" : "Pause after this file")),
+    live: true, onStatus: draw, tools: [tool(status.paused ? "play" : "pause", status.paused ? "Resume" : "Pause Queue", async () => { await api("queue/pause", "POST", { paused: !status.paused }); if (!status.paused && status.current) toast("The current file finishes first"); await poll(); render(true); })], nodes: [
       working,
       q.items.length > 0 && h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Up next", "Current order", "Added by", "Size", ""].map((x) => h("th", {}, x)))),
         h("tbody", {}, q.items.map((j) => h("tr", {}, h("td", {}, h("a", { href: `#/title/${j.title_id}`, class: "name" }, j.label), h("div", { class: "path" }, j.path.split("/").pop())), h("td", {}, order(j.before)),
@@ -510,7 +526,7 @@ async function historyView(_, p) {
   const r = await api("history?" + new URLSearchParams(p));
   const go = (c) => { location.hash = url("history", { ...p, page: "", ...c }); };
   return {
-    live: true, nodes: [h("h1", {}, "History"),
+    live: true, tools: [tool("scan", "Refresh", () => render(true))], nodes: [
       h("div", { class: "filters" }, [["", "All"], ["failed", "Failed"]].map(([k, l]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => go({ filter: k }) }, l))),
       r.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["File", "Result", "Added by", "Took", "When"].map((x) => h("th", {}, x)))),
         h("tbody", {}, r.items.map((j) => h("tr", { class: "link", onclick: () => (j.media_id ? fileDialog(j.media_id) : null) }, h("td", {}, h("a", { href: `#/title/${j.title_id}`, onclick: (e) => e.stopPropagation() }, j.label), h("div", { class: "path" }, j.path.split("/").pop())),
@@ -520,144 +536,76 @@ async function historyView(_, p) {
   };
 }
 
-// ---- settings ----
-
-async function settingsView() {
-  const { settings: s, api_key } = await api("settings");
-  const sessions = await api("sessions");
-  const changes = {}, errors = {};
-  const saveButton = h("button", { class: "btn primary", disabled: true, onclick: act(save) }, "Save changes");
-  const set = (k, v) => {
-    if (!(k in s) || JSON.stringify(v) === JSON.stringify(s[k].value)) delete changes[k]; else changes[k] = v;
-    saveButton.disabled = !Object.keys(changes).length;
-  };
-  async function save() {
-    if (changes.dry_run === false && !await confirmDialog("Turn off dry run?", `Files that need fixing (currently ${status.counts.needs_fix.toLocaleString()}) will be queued and rewritten one at a time. Each copy is checked before it replaces the original.`, "Save and start fixing")) return;
-    Object.values(errors).forEach((e) => { e.hidden = true; });
-    try {
-      const r = await api("settings", "PUT", { changes });
-      toast(r.queued ? `Saved. ${plural(r.queued, "file")} queued.` : "Saved");
-      await poll();
-      render();
-    } catch (e) {
-      for (const [k, m] of Object.entries(e.fields || {})) if (errors[k]) { errors[k].textContent = m; errors[k].hidden = false; }
-      errors[Object.keys(e.fields || {})[0]]?.scrollIntoView({ block: "center" });
-      throw e;
-    }
-  }
-  const field = (k, label, control, help) => {
-    errors[k] = h("span", { class: "error-text", role: "alert", hidden: true });
-    control.id ||= "f-" + k;
-    return h("div", { class: "field" }, h("label", { for: control.id }, label), h("div", { class: "stack" }, control, errors[k], help && h("span", { class: "help" }, help),
-      s[k]?.differs && h("span", { class: "help" }, `This overrides the container variable ${s[k].variable}. `, h("button", { class: "btn plain", onclick: act(async () => { await api("settings", "PUT", { reset: [k] }); toast("Using the container value"); await poll(); render(); }) }, "Use container value"))));
-  };
-  const toggle = (k, label, help) => field(k, label, h("input", { type: "checkbox", checked: s[k].value, style: { marginTop: "10px" }, onchange: (e) => set(k, e.target.checked) }), help);
-  const number = (k, label, help) => field(k, label, h("input", { type: "number", min: 0, value: String(s[k].value), style: { width: "120px" }, oninput: (e) => set(k, e.target.value === "" ? null : Number(e.target.value)) }), help);
-  const lines = (k, label, help, ph) => field(k, label, h("textarea", { rows: 2, placeholder: ph || "", spellcheck: "false", value: s[k].value.join("\n"), oninput: (e) => set(k, e.target.value.split("\n").map((x) => x.trim()).filter(Boolean)) }), help);
-  const secret = (k, label, help) => {
-    const i = h("input", { type: "password", autocomplete: "off", placeholder: s[k].set ? "Saved. Type to replace it." : "", oninput: () => { delete changes[k]; if (i.value) changes[k] = i.value; saveButton.disabled = !Object.keys(changes).length; } });
-    const f = field(k, label, i, help);
-    if (s[k].set) f.lastChild.append(h("button", { class: "btn plain", onclick: act(async () => { await api("settings", "PUT", { changes: { [k]: "" } }); toast("Removed"); render(); }) }, "Remove"));
-    return f;
-  };
-  const langBox = h("div", {});
-  const drawLangs = (l) => langBox.replaceChildren(languagePicker(l, (n) => { set("preferred_languages", n); drawLangs(n); }));
-  drawLangs(s.preferred_languages.value);
-  const plexUrl = h("input", { type: "url", value: s.plex_url.value, placeholder: "http://192.168.1.10:32400", oninput: (e) => set("plex_url", e.target.value.trim().replace(/\/$/, "")) });
-  const plexToken = secret("plex_token", "Token", "Lets plex-audiofix show posters and ask Plex to rescan fixed files. It is never shown again after saving.");
-  const notifyUrl = secret("notify_url", "Send to", "A Discord webhook or ntfy topic address. You get one message when the queue finishes.");
-  const test = (path, data) => h("button", { class: "btn", onclick: act(async () => toast((await api(`settings/test/${path}`, "POST", data())).message)) }, "Test");
-  const hook = h("input", { readonly: "", value: `${location.origin}${location.pathname}api/webhook?apikey=${api_key}`, onfocus: (e) => e.target.select() });
-  const copy = h("button", { class: "btn", onclick: () => { hook.select(); document.execCommand("copy"); toast("Copied"); } }, "Copy"); // navigator.clipboard needs https
-  const section = (title, ...kids) => h("section", { class: "card narrow" }, h("h2", {}, title), kids);
-  const pw = ["current", "new", "again"].map((n) => h("input", { type: "password", autocomplete: n === "current" ? "current-password" : "new-password", required: true }));
-  return {
-    title: "Settings", nodes: [
-      h("h1", {}, "Settings"),
-      section("Fixing",
-        toggle("dry_run", "Dry run", "Only show what would be fixed. Fixing a file yourself still works."),
-        field("preferred_languages", "Preferred audio", langBox, "The first of these found in a file becomes its first track. You can choose differently for a single title on its page."),
-        toggle("skip_hardlinked", "Wait for torrents", "Leave files alone while they are hardlinked to a seeding torrent. Otherwise fixing them uses extra disk space.")),
-      section("Library",
-        lines("media_dirs", "Media folders", "One folder per line, as seen inside the container."),
-        number("interval_minutes", "Scan every (minutes)"),
-        number("min_file_age_minutes", "Minimum file age (minutes)", "Scans skip files changed more recently than this, in case they are still copying. Sonarr and Radarr imports are always checked at once.")),
-      section("Sonarr and Radarr",
-        h("div", { class: "field" }, h("label", { for: "hook" }, "Webhook address"), h("div", { class: "stack" }, Object.assign(hook, { id: "hook" }), h("div", { class: "row" }, copy,
-          h("button", { class: "btn plain", onclick: act(async () => { if (await confirmDialog("Replace the API key?", "Sonarr, Radarr and anything else using the old key stop working until you give them the new address.", "Replace key", true)) { await api("apikey", "POST", {}); render(); } }) }, "Replace key")),
-        h("span", { class: "help" }, "In Sonarr or Radarr, open Settings > Connect, add a Webhook, turn on On Import and On Upgrade, and paste this address. It contains your API key."))),
-        toggle("webhook_require_key", "Require API key", "Turn this off only while older connections without a key still need to work."),
-        lines("arr_path_map", "Path map", "Only needed if they see your media at a different path. One per line.", "/tv:/data/media/tv")),
-      section("Plex", field("plex_url", "Address", plexUrl), plexToken,
-        lines("plex_path_map", "Path map", "Only needed if Plex sees your media at a different path. Container path first, one per line.", "/data/media:/media"),
-        h("div", {}, test("plex", () => ({ url: plexUrl.value, token: changes.plex_token || "" })))),
-      section("Notifications", notifyUrl, h("div", {}, test("notify", () => ({ url: changes.notify_url || "" })))),
-      h("div", { class: "savebar narrow" }, saveButton),
-      section("Account", h("form", { class: "card", style: { padding: "0" }, onsubmit: async (e) => {
-        e.preventDefault();
-        if (pw[1].value !== pw[2].value) return toast("The two new passwords don't match.", true);
-        try { await api("password", "POST", { current: pw[0].value, new: pw[1].value }); toast("Password changed. Other devices were signed out."); e.target.reset(); render(); } catch (err) { toast(err.message, true); }
-      } }, ["Current password", "New password", "New password again"].map((l, i) => h("div", { class: "field" }, h("label", { for: "pw" + i }, l), Object.assign(pw[i], { id: "pw" + i }))), h("div", {}, h("button", { class: "btn" }, "Change password"))),
-      h("h2", {}, "Signed-in devices"), sessions.map((x) => h("div", {}, h("div", {}, browser(x.agent), x.current ? " (this one)" : ""), h("div", { class: "dim" }, `${x.ip}, active ${ago(x.seen)}`))),
-      sessions.length > 1 && h("div", {}, h("button", { class: "btn", onclick: act(async () => { await api("sessions/others", "DELETE"); toast("Other devices signed out"); render(); }) }, "Sign out other devices")))],
-  };
-}
 function browser(agent) {
   const b = [["Edg/", "Edge"], ["Firefox/", "Firefox"], ["OPR/", "Opera"], ["Chrome/", "Chrome"], ["Safari/", "Safari"]].find(([k]) => agent.includes(k));
   const os = [["iPhone", "iPhone"], ["iPad", "iPad"], ["Android", "Android"], ["Windows", "Windows"], ["Mac OS", "Mac"], ["Linux", "Linux"]].find(([k]) => agent.includes(k));
   return b ? `${b[1]}${os ? " on " + os[1] : ""}` : agent.slice(0, 60) || "Unknown device";
 }
 
-// ---- system ----
-
-async function systemView() {
-  const s = await api("system"), c = status.counts;
-  return {
-    live: true, title: "System", nodes: [h("h1", {}, "System"),
-      h("section", { class: "card narrow" }, h("h2", {}, "Health"), s.health.length ? s.health.map((x) => h("div", { class: "health" }, h("span", { class: "st " + ({ error: "bad", warning: "todo" }[x.level] || "wait") }), h("span", {}, x.message), h("span", { class: "dim" }, x.fix))) : h("span", { class: "st good" }, "No problems found")),
-      h("section", { class: "card narrow" }, h("h2", {}, "Library"), h("div", { class: "stats num" }, [[c.titles, "titles"], [c.total, "files"], [c.fixed, "fixed"], [c.needs_fix, "need fixing"], [c.error, "errors"]].map(([n, l]) => h("span", {}, h("b", {}, n.toLocaleString()), l))),
-        h("p", { class: "dim" }, s.scan.running ? "Scanning now." : `Last scan ${ago(s.scan.last)}.` + (s.scan.next ? ` Next one at ${new Date(s.scan.next * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.` : ""))),
-      h("section", { class: "card narrow" }, h("h2", {}, "Disk space"), s.disks.map((d) => h("div", {}, h("div", { class: "row" }, h("span", { class: "grow" }, d.path), h("span", { class: "dim num" }, `${bytes(d.free)} free of ${bytes(d.total)}`)), bar(1 - d.free / d.total)))),
-      h("p", { class: "dim" }, `plex-audiofix ${s.version}`)],
-  };
-}
-
-async function logsView() {
-  const lines = await api("logs");
-  return {
-    title: "Logs", nodes: [h("div", { class: "row" }, h("h1", { class: "grow" }, "Logs"), h("button", { class: "btn", onclick: () => render() }, icon("scan"), "Refresh")),
-      h("p", { class: "dim" }, "Newest first, since the container last started. The container log goes back further."),
-      h("div", { class: "scroll log" }, lines.map((l) => h("div", { class: l.level }, h("span", { class: "dim" }, when(l.time)), h("span", {}, l.level), h("span", {}, l.message))))],
-  };
-}
-
 // ---- routing ----
 
-const VIEWS = { library: libraryView, title: titleView, queue: queueView, history: historyView, settings: settingsView, system: systemView, logs: logsView };
+const VIEWS = { library: libraryView, title: titleView, queue: queueView, history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
 
 async function render(quiet) {
   const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
   const [name, arg] = path.split("/"), mine = ++renderId;
   const here = name in VIEWS ? name : "library";
   if (!quiet) document.querySelectorAll("dialog").forEach((d) => d.close());
-  side.querySelectorAll("nav a").forEach((a) => {
-    const on = a.getAttribute("href") === (location.hash || "#/library") || (a.getAttribute("href") === `#/${here}` && !(here === "library" && /kind=/.test(query || "")));
-    on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
+  shownHash = location.hash;
+  const kind = new URLSearchParams(query).get("kind"), target = "#/" + (here === "library" && kind ? `library?kind=${kind}` : here === "system" ? `system/${arg || "status"}` : arg && here === "settings" ? `settings/${arg}` : here);
+  side.querySelectorAll(".group").forEach((g, i) => {
+    g.classList.toggle("open", i === SECTION[here]);
+    g.querySelectorAll("a").forEach((a) => (a.getAttribute("href") === target ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
   });
   try {
     const v = await VIEWS[here](arg, Object.fromEntries(new URLSearchParams(query)));
     if (mine !== renderId || !user) return;
     view = v;
+    const tools = (v.tools || []).filter(Boolean);
+    toolbar.hidden = !tools.length;
+    toolbar.replaceChildren(...tools);
     main.replaceChildren(...v.nodes.flat().filter(Boolean));
     document.title = `${v.title || here[0].toUpperCase() + here.slice(1)} - plex-audiofix`;
     if (!quiet) scrollTo(0, 0);
   } catch (e) {
     if (mine !== renderId || !user || quiet) return;
     view = null;
+    toolbar.hidden = true;
     main.replaceChildren(h("div", { class: "empty" }, h("h2", {}, e.message), h("button", { class: "btn", onclick: () => render() }, "Try again")));
   }
 }
-addEventListener("hashchange", () => user && render());
+addEventListener("hashchange", async () => {
+  if (!user || location.hash === shownHash) return;
+  if (view?.dirty?.()) { // put the address back while asking
+    const wanted = location.hash;
+    history.replaceState(null, "", shownHash);
+    if (!await confirmDialog("Unsaved Changes", "You have unsaved changes. Leave this page and lose them?", "Discard Changes", true)) return;
+    view = null;
+    location.hash = wanted;
+    return;
+  }
+  render();
+});
+addEventListener("beforeunload", (e) => view?.dirty?.() && e.preventDefault());
+
+// Theme is remembered in the browser too, so the sign-in page matches.
+function applyTheme() {
+  const theme = localStorage.theme || "auto";
+  document.documentElement.dataset.theme = theme === "auto" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : theme;
+  document.documentElement.classList.toggle("impaired", localStorage.impaired === "true");
+}
+matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
+applyTheme();
+
+async function loadPreferences() {
+  const r = await api("settings"), s = r.settings;
+  languages = r.languages;
+  prefs.relative = s.ui_relative_dates.value;
+  prefs.hour12 = s.ui_time_format.value === "12h";
+  localStorage.theme = s.ui_theme.value;
+  localStorage.impaired = s.ui_color_impaired.value;
+  applyTheme();
+}
 
 async function boot() {
   clearTimeout(pollTimer);
@@ -674,9 +622,8 @@ async function boot() {
   view = null;
   signature = "";
   frame();
-  [status, { languages }] = await Promise.all([api("status"), api("settings")]);
+  [status] = await Promise.all([api("status"), loadPreferences()]);
   showNow();
   await render();
   poll();
 }
-boot();

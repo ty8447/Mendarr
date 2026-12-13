@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQ
   manual INTEGER NOT NULL DEFAULT 0, checked REAL, fixed_at REAL, added REAL);
 CREATE INDEX IF NOT EXISTS media_title ON media(title_id);
 CREATE INDEX IF NOT EXISTS media_status ON media(status);
+CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, events TEXT NOT NULL,
+  config TEXT NOT NULL, added REAL);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, media_id INTEGER, path TEXT NOT NULL, label TEXT, title_id INTEGER,
   state TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, request TEXT, size INTEGER,
   before TEXT, after TEXT, error TEXT, created REAL, started REAL, finished REAL);

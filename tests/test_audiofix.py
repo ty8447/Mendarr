@@ -1,7 +1,7 @@
 """End-to-end tests on small generated media files. Needs ffmpeg and mkvmerge: run them inside the container with
 docker run --rm -v "$PWD/tests:/app/tests" --entrypoint python3 plex-audiofix -m unittest discover -s /app/tests -v
 """
-import json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest, zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
@@ -11,7 +11,8 @@ for var in ("MEDIA_DIRS", "PREFERRED_LANGUAGES", "DRY_RUN", "SKIP_HARDLINKED", "
     os.environ.pop(var, None)
 os.environ["MIN_FILE_AGE_MINUTES"] = "0"
 
-from server import auth, config, db, media  # noqa: E402
+from server import auth, backup, config, connections, db, media  # noqa: E402
+import server.engine as engine_module  # noqa: E402
 from server.engine import Engine  # noqa: E402
 import server.web as web  # noqa: E402
 
@@ -49,7 +50,7 @@ class Case(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         db.init(os.path.join(self.dir, "state.db"))
-        self.engine = web.engine = Engine()
+        self.engine = web.engine = engine_module.engine = Engine()
         auth.throttle = auth.Throttle()
 
     def file(self, *parts):
@@ -292,7 +293,7 @@ class Security(Case):
         for rule in web.app.url_map.iter_rules():
             if rule.endpoint in web.PUBLIC:
                 continue
-            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1")
+            url = rule.rule.replace("<int:tid>", "1").replace("<int:fid>", "1").replace("<int:job_id>", "1").replace("<int:cid>", "1").replace("<name>", "scan")
             for method in rule.methods - {"HEAD", "OPTIONS"}:
                 self.assertEqual(c.open(url, method=method, json={}).status_code, 401, f"{method} {url}")
 
@@ -316,7 +317,7 @@ class Security(Case):
     def test_other_sites_cannot_post(self):
         c = self.client()
         c.environ_base.pop("HTTP_X_REQUESTED_WITH")
-        self.assertEqual(c.post("/api/scan", json={}).status_code, 403)
+        self.assertEqual(c.post("/api/tasks/scan", json={}).status_code, 403)
 
     def test_login_is_throttled(self):
         self.client()
@@ -333,8 +334,8 @@ class Security(Case):
 
     def test_password_change_signs_out_others(self):
         a, b = self.client(), self.client()
-        self.assertEqual(a.post("/api/password", json=dict(current="nope", new="x" * 12)).status_code, 400)
-        self.assertEqual(a.post("/api/password", json=dict(current=PASSWORD, new="x" * 12)).status_code, 200)
+        self.assertEqual(a.post("/api/account", json=dict(current="nope", new="x" * 12)).status_code, 400)
+        self.assertEqual(a.post("/api/account", json=dict(current=PASSWORD, new="x" * 12)).status_code, 200)
         self.assertEqual((a.get("/api/status").status_code, b.get("/api/status").status_code), (200, 401))
 
     def test_logout(self):
@@ -424,6 +425,99 @@ class Plex(Case):
         self.assertEqual((r.data, r.mimetype), (jpeg, "image/jpeg"))
         self.drain()
         self.assertIn(("/library/sections/1/refresh?path=/plex/tv/Show/Season%2001", "tok"), seen)
+
+
+class Connections(Case):
+    TOKEN = "123456:" + "a" * 30
+
+    def test_secrets_are_kept_but_never_shown(self):
+        c = self.client()
+        new = dict(type="telegram", name="Phone", events=["fixed"], config=dict(token=self.TOKEN, chat_id="42"))
+        self.assertEqual(c.post("/api/connections", json=new).status_code, 200)
+        r = c.get("/api/connections")
+        self.assertNotIn(self.TOKEN, r.text)
+        item = r.json["items"][0]
+        self.assertEqual((item["config"], item["events"]), (dict(token="", chat_id="42"), ["fixed"]))
+        item.update(events=["failed"], config=dict(token="", chat_id="43"))
+        self.assertEqual(c.put(f"/api/connections/{item['id']}", json=item).status_code, 200)
+        self.assertEqual(json.loads(db.value("SELECT config FROM connections")), dict(token=self.TOKEN, chat_id="43"))
+        self.assertEqual(c.delete(f"/api/connections/{item['id']}").status_code, 200)
+        self.assertEqual(c.get("/api/connections").json["items"], [])
+
+    def test_rejects_bad_input(self):
+        c = self.client()
+        for bad in (dict(type="smoke"), dict(type="discord", name="x", events=[], config=dict(url="file:///etc/passwd")),
+                    dict(type="discord", name="", events=[], config=dict(url="https://x")), dict(type="ntfy", name="x", events=["nope"], config={}),
+                    dict(type="telegram", name="x", events=[], config=dict(token="../../x", chat_id="1"))):
+            self.assertEqual(c.post("/api/connections", json=bad).status_code, 400, bad)
+
+    def test_events_reach_the_right_connection(self):
+        for name, events in (("good", ["fixed"]), ("bad", ["failed"])):
+            connections.save(dict(type="webhook", name=name, events=events, config=dict(url=f"https://{name}.example")))
+        make(self.file("movies", "A", "a.mkv"), ["jpn", "eng"])
+        with open(make(self.file("movies", "B", "b.mkv"), ["jpn", "eng"]), "rb"):
+            sent = []
+            with mock.patch.object(connections, "deliver", side_effect=lambda kind, cfg, event, text: sent.append((cfg["url"], event, text))):
+                self.scan(dry_run=False)
+                real = media.remux
+                with mock.patch.object(media, "remux", side_effect=lambda p, *a: real(p, *a) if p.endswith("a.mkv") else (_ for _ in ()).throw(RuntimeError("boom"))):
+                    self.drain()
+        self.assertEqual(sorted(x[:2] for x in sent), [("https://bad.example", "failed"), ("https://good.example", "fixed")])
+        self.assertIn("boom", next(x[2] for x in sent if x[1] == "failed"))
+
+    def test_health_is_reported_once(self):
+        connections.save(dict(type="webhook", name="x", events=["health"], config=dict(url="https://x.example")))
+        sent = []
+        with mock.patch.object(connections, "deliver", side_effect=lambda *a: sent.append(a[3])):
+            self.engine.plex_error = "unreachable"
+            self.engine.report_health()
+            self.engine.report_health()
+        self.assertEqual(len([s for s in sent if "unreachable" in s]), 1)
+
+    def test_old_notify_url_becomes_a_connection(self):
+        with mock.patch.dict(os.environ, NOTIFY_URL="https://discord.com/api/webhooks/1/x"):
+            connections.import_notify_url()
+            connections.import_notify_url()
+        self.assertEqual([(c["type"], c["name"]) for c in db.rows("SELECT * FROM connections")], [("discord", "Discord")])
+
+
+class SystemPages(Case):
+    def test_backup_round_trip(self):
+        c = self.client()
+        self.assertEqual(c.post("/api/tasks/backup", json={}).status_code, 200)
+        (item,) = c.get("/api/backups").json
+        r = c.get(f"/api/backups/{item['name']}")
+        path = os.path.join(self.dir, "restored")
+        with zipfile.ZipFile(io.BytesIO(r.data)) as z:
+            z.extractall(path)
+        r.close()
+        old = sqlite3.connect(os.path.join(path, "state.db"))
+        self.assertEqual(old.execute("SELECT username, (SELECT COUNT(*) FROM sessions) FROM users").fetchone(), ("cole", 0))
+        old.close()
+        for bad in ("..%2fstate.db", "state.db", "%2e%2e"):
+            self.assertIn(c.get(f"/api/backups/{bad}").status_code, (404, 405), bad)
+        self.assertEqual(c.delete(f"/api/backups/{item['name']}").status_code, 200)
+        self.assertEqual(os.listdir(backup.folder()), [])
+
+    def test_old_scheduled_backups_are_removed(self):
+        keep, gone = backup.create("manual"), backup.create("scheduled")
+        for n in (keep, gone):
+            os.utime(os.path.join(backup.folder(), n), (0, 0))
+        backup.clean()
+        self.assertEqual([b["name"] for b in backup.listing()], [keep])
+
+    def test_folders(self):
+        make(self.file("movies", "A", "a.mkv"), ["eng"])
+        self.scan()
+        c = self.client()
+        self.assertEqual(c.get("/api/folders", query_string=dict(path=self.root)).json["folders"], ["movies"])
+        self.assertEqual(c.get("/api/folders", query_string=dict(path=self.root + "/nope")).status_code, 400)
+        self.assertEqual([(d["path"], d["files"]) for d in c.get("/api/rootfolders").json], [(self.root, 1)])
+
+    def test_username_change(self):
+        c = self.client()
+        self.assertEqual(c.post("/api/account", json=dict(current=PASSWORD, username="sam")).json, {"user": "sam"})
+        self.assertEqual(c.get("/api/session").json["user"], "sam")
 
 
 class PlexAddress(Case):
