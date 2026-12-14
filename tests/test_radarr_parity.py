@@ -347,21 +347,24 @@ class Courses(Case):
         at = "/data/media/courses/After Effects/"
         self.assertEqual(self.describe(at + "10. Rotoscoping/1  Make a Selection.mp4"), ("After Effects", "show", 10, "10. Rotoscoping"))
         self.assertEqual(self.describe(at + "03 - Light/02 - Shadows.mp4"), ("After Effects", "show", 3, "03 - Light"))
-        for path, name in ((at + "10. Rotoscoping/Notes.mp4", "10. Rotoscoping"), ("/data/media/courses/10. Rotoscoping/1 a.mp4", "10. Rotoscoping"),
+        self.assertEqual(self.describe(at + "11. Screens/4  CC 2019 Update Mocha.mp4")[3], "11. Screens")
+        self.assertEqual(self.describe(at + "11. Screens/5  What is new in 2020.mp4")[3], "11. Screens")
+        for path, name in (("/data/media/courses/Bond/1. Dr No/01.Dr.No.1962.1080p.mkv", "1. Dr No"), (at + "10. Rotoscoping/Notes.mp4", "10. Rotoscoping"), ("/data/media/courses/10. Rotoscoping/1 a.mp4", "10. Rotoscoping"),
                            ("/data/media/courses/Bond/01. Dr No (1962)/01 Dr No.mkv", "01. Dr No"), ("/data/media/courses/Bond/1. Dr No/007 Dr No (1962).mkv", "1. Dr No"),
                            ("/data/media/courses/movies/10. Film/1 a.mkv", "10. Film"), ("/data/media/courses/Shows/9-1-1 (2018)/9-1-1 S01E01.mkv", "9-1-1")):
             got = self.describe(path)
             self.assertEqual((got[0], got[3]), (name, None), path)
 
     def test_chapters_become_one_title(self):
-        files = {k: make(self.file("After Effects", *k.split("/")), ["eng"]) for k in ("2. Basics/1 Intro.mkv", "2. Basics/10 End.mkv", "2. Basics/2 Next.mkv", "10. Masks/1 Mask.mkv", "Welcome.mkv")}
+        # The year in a lesson's name kept it apart in 3.3.0.
+        files = {k: make(self.file("After Effects", *k.split("/")), ["eng"]) for k in ("2. Basics/1 Intro.mkv", "2. Basics/10 End.mkv", "2. Basics/2 Next.mkv", "10. Masks/1 CC 2019 Mask.mkv", "Welcome.mkv")}
         self.scan()
         c = self.client()
         shown = lambda: [(t["name"], t["kind"], t["files"]) for t in c.get("/api/titles").json["items"]]
         self.assertEqual(shown(), [("After Effects", "show", 5)])
         one = c.get("/api/titles/%d" % c.get("/api/titles").json["items"][0]["id"]).json
         self.assertEqual(one["chapters"], {"2": "2. Basics", "10": "10. Masks"})
-        self.assertEqual([f["name"] for f in one["files"]], ["1 Intro.mkv", "2 Next.mkv", "10 End.mkv", "1 Mask.mkv", "Welcome.mkv"])
+        self.assertEqual([f["name"] for f in one["files"]], ["1 Intro.mkv", "2 Next.mkv", "10 End.mkv", "1 CC 2019 Mask.mkv", "Welcome.mkv"])
         # How 3.2 stored it: a title per chapter, one of them not monitored.
         with db.transaction():
             for n, name in ((2, "2. Basics"), (10, "10. Masks")):
@@ -375,10 +378,16 @@ class Courses(Case):
         self.assertEqual(shown(), [("After Effects", "show", 4)])
         t = db.one("SELECT * FROM titles WHERE name='After Effects'")
         self.assertEqual((t["monitored"], t["languages"], t["seasons_off"]), (1, '["ger"]', "[10]"))
-        self.assertEqual(db.value("SELECT monitored FROM media WHERE path=?", files["10. Masks/1 Mask.mkv"]), 0)
+        self.assertEqual(db.value("SELECT monitored FROM media WHERE path=?", files["10. Masks/1 CC 2019 Mask.mkv"]), 0)
         self.assertEqual((db.value("SELECT COUNT(*) FROM titles"), db.value("SELECT COUNT(*) FROM jobs WHERE title_id=?", t["id"])), (1, 2))
         self.engine.run_scan()
         self.assertEqual(shown(), [("After Effects", "show", 5)])
+        with db.transaction():  # one lesson left behind next to the course, as 3.3.0 did
+            t2 = db.run("INSERT INTO titles(path, name, kind) VALUES(?,'10. Masks','movie')", self.file("After Effects", "10. Masks")).lastrowid
+            db.run("UPDATE media SET title_id=?, season=NULL WHERE path=?", t2, files["10. Masks/1 CC 2019 Mask.mkv"])
+        self.engine.enforce_folders()
+        self.assertEqual(shown(), [("After Effects", "show", 5)])
+        self.assertEqual(db.value("SELECT languages FROM titles WHERE id=?", t["id"]), '["ger"]')
 
 
 class Categories(Case):
