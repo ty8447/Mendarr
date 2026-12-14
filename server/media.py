@@ -384,10 +384,11 @@ def describe(path, roots):
     if m and os.path.dirname(folder) not in roots and not LIBRARY.fullmatch(os.path.basename(os.path.dirname(folder))):
         season = int(m[1] or m[2] or 0)
         folder = os.path.dirname(folder)
-    # Course/10. Chapter/1 Lesson.mp4. Both have to be numbered and the folder can't have a year, so a set of films isn't one.
+    # Course/10. Chapter/1 Lesson.mp4. Both have to be numbered, and a year like a film's, (1962) or .1962., rules it out.
+    # A lesson can mention one: "4 CC 2019 Update.mp4".
     inner, outer = os.path.basename(folder), os.path.dirname(folder)
     number = CHAPTER.match(inner) if not ep and not m and folder not in roots else None
-    if number and re.match(r"\d{1,3}[\s.)_-]", stem) and not YEAR.search(inner) and not YEAR.search(stem) \
+    if number and re.match(r"\d{1,3}[\s.)_-]", stem) and not YEAR.search(inner) and not re.search(r"[(\[.](?:19|20)\d{2}[)\].]", stem) \
             and any(outer.startswith(r.rstrip("/") + "/") for r in roots) and not LIBRARY.fullmatch(os.path.basename(outer)):
         season, chapter, folder = int(number[1]), inner, outer
     kind = "show" if ep or season is not None else "movie"
