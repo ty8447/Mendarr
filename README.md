@@ -22,7 +22,7 @@ How it runs on its own:
 Open `http://<UNRAID-IP>:8787`. The first visit asks you to create the one account that protects it, so do
 that right after installing.
 
-- **Library:** posters or a table, search, and filters such as Needs fixing or Errors. Open a title to see every
+- **Library:** posters or a table, search, and filters such as Needs fixing, Errors or audio language. Open a title to see every
   file's audio tracks in playing order.
 - **Tabs:** link Movies, TV Shows and tabs of your own to as many folders as you want, for example one for Broadway and one for
   Masterclass. Press **Tabs** in the library, or see Settings > Media Management. Without folders, Movies and TV Shows show
@@ -149,7 +149,15 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
 - It never runs as root unless you set `PUID=0`. The Unraid template and `docker-compose.yml` also make the container
   read-only and drop its privileges. For a container you already have, add this under Extra Parameters (Advanced View):
   `--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --cap-add=DAC_OVERRIDE --pids-limit=200`
-- One account, password hashed with scrypt, sign-in attempts limited per address. Sessions are `HttpOnly`, `SameSite=Strict`
+- ffmpeg, mkvmerge and the language listener read files that came from the internet, so they run isolated (Landlock and seccomp).
+  Each one reaches only the file it works on, and has no network, no keys and no hold on other programs. System > Status says
+  whether your system supports all of it ("Media Tools Isolated"); file isolation needs Linux 5.13 or newer.
+- A new installation can only be set up from the local network, so that a stranger can't claim it first.
+- Root folders, backups, the API key and every security setting need the password again when it wasn't typed in the last 15
+  minutes. A stolen session can't open the server further or download your keys.
+- **On Security Event** in a notification warns about sign-ins from a new address, password guessing, a changed password and
+  downloaded backups.
+- One account, password hashed with scrypt, sign-in attempts limited per address. Easy passwords are refused. Sessions are `HttpOnly`, `SameSite=Strict`
   cookies that you can end from Settings. Changing the password signs out every other device.
 - Tokens, API keys and notification secrets are never sent back to the browser, and a saved one is only sent to the address it was
   saved for. Backups do contain them.

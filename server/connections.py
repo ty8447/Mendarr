@@ -6,7 +6,7 @@ from . import config, db
 
 log = logging.getLogger("mendarr")
 EVENTS = {"fixed": "On File Fixed", "failed": "On Fix Failed", "issue": "On Reported Issue", "approval": "On Approval Needed", "health": "On Health Issue", "restored": "On Health Restored",
-          "update": "On Application Update"}
+          "update": "On Application Update", "security": "On Security Event"}
 
 
 class Field:
@@ -106,6 +106,21 @@ def is_local(host):
         return False
 
 
+CLOUD = {"100.100.100.200", "fd00:ec2::254"}
+
+
+def refuse_internal(host):
+    """Rented servers hand out their own keys at special addresses that no app or notification ever uses. ValueError for those."""
+    try:
+        found = {a[4][0].split("%")[0] for a in socket.getaddrinfo((host or "").strip("[]"), None, proto=socket.IPPROTO_TCP)}
+    except (OSError, UnicodeError):
+        return  # the request itself will say what is wrong
+    for a in map(ipaddress.ip_address, found):
+        a = getattr(a, "ipv4_mapped", None) or a
+        if a.is_link_local or a.is_multicast or str(a) in CLOUD:
+            raise ValueError("that address isn't allowed")
+
+
 def tls(host):
     """How to check a server's certificate. Only local servers can be exempted."""
     context = ssl.create_default_context()
@@ -131,6 +146,8 @@ def proxy_for(url):
 
 def _open(request, timeout):
     url, handlers = request.full_url, [_NoRedirects]
+    if not proxy_for(url):
+        refuse_internal(urlsplit(url).hostname)
     if config.get("proxy_enabled"):  # otherwise the container's own https_proxy variable counts
         proxy = proxy_for(url)
         handlers.append(urllib.request.ProxyHandler({"https": proxy} if proxy else {}))
@@ -179,6 +196,7 @@ def _mail(cfg, title, message):
     m["Subject"], m["From"], m["To"] = title, cfg["sender"], ", ".join(_people(cfg["to"]))
     m["Date"], m["Message-ID"] = email.utils.formatdate(localtime=True), email.utils.make_msgid(domain="mendarr.local")
     m.set_content(message)
+    refuse_internal(cfg["server"])
     args = dict(host=cfg["server"], port=int(cfg["port"]), timeout=20)
     with smtplib.SMTP_SSL(**args, context=tls(cfg["server"])) if cfg["encryption"] == "tls" else smtplib.SMTP(**args) as s:
         if cfg["encryption"] == "starttls":
@@ -215,7 +233,7 @@ def deliver(kind, cfg, event, message):
         as_json(f"{at}/message", {"title": title, "message": message, "priority": int(cfg["priority"])}, {"X-Gotify-Key": cfg["token"]})
     elif kind == "apprise":
         to = {} if cfg["key"] else {"urls": cfg["urls"]}
-        as_json(f"{at}/notify" + (f"/{cfg['key']}" if cfg["key"] else ""), {"title": title, "body": message, "type": "warning" if event in ("failed", "health") else "info", **to})
+        as_json(f"{at}/notify" + (f"/{cfg['key']}" if cfg["key"] else ""), {"title": title, "body": message, "type": "warning" if event in ("failed", "health", "security") else "info", **to})
     elif kind == "pushover":
         as_form("https://api.pushover.net/1/messages.json", {"token": cfg["token"], "user": cfg["user"], "title": title, "message": message[:1024], "priority": cfg["priority"], "device": cfg["device"]})
     elif kind == "pushbullet":

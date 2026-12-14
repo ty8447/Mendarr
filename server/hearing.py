@@ -2,10 +2,10 @@
 
 Sections from all over the file are judged one by one and then averaged, so that a song, a quiet scene or a few lines in
 another language don't decide the outcome."""
-import json, os, shutil, subprocess, threading
+import json, os, shutil, threading
 from concurrent.futures import ThreadPoolExecutor
 
-from . import media
+from . import media, sandbox
 
 HOME = os.environ.get("LISTEN_DIR", "/opt/listen")  # the program and its model, put there by the Dockerfile
 SECTIONS, SECONDS = 10, 30
@@ -34,8 +34,8 @@ def places(duration, again=False):
 
 def clip(path, nth, start):
     """One section as the sound the model expects, filled up with silence. Empty if there is nothing at this point."""
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *media.SAFE_INPUT, "-ss", f"{start:.1f}", "-i", path, "-map", f"0:a:{int(nth)}",
-                        "-t", str(SECONDS), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    r = sandbox.run(["ffmpeg", "-nostdin", "-v", "error", *media.SAFE_INPUT, "-ss", f"{start:.1f}", "-i", path, "-map", f"0:a:{int(nth)}",
+                        "-t", str(SECONDS), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], [path], timeout=120)
     return r.stdout[:BYTES].ljust(BYTES, b"\0") if len(r.stdout) > 16000 else b""
 
 
@@ -46,7 +46,7 @@ def judge(sound):
     if nice := shutil.which("nice"):
         command = [nice, "-n", "10", *command]  # fixing and playing go first
     with _judging:
-        r = subprocess.run(command, input=sound, capture_output=True, timeout=600, env={"LD_LIBRARY_PATH": os.path.join(HOME, "lib")})
+        r = sandbox.run(command, [HOME], input=sound, timeout=600, env={"LD_LIBRARY_PATH": os.path.join(HOME, "lib")})
     if r.returncode:
         raise RuntimeError(r.stderr.decode("utf-8", "replace").strip()[-200:] or f"the listener stopped ({r.returncode})")
     return [json.loads(line) for line in r.stdout.splitlines()]
