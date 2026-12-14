@@ -34,6 +34,7 @@ const ICONS = {
   right: "M9 6l6 6-6 6", disk: "M4 5h16v14H4zM4 14h16M16 17h.01", user: "M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM4 21c0-5 4-7 8-7s8 2 8 7", globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18", history: "M4 5v5h5M4 10a8 8 0 1 1 1 6M12 8v5l3 2",
   bookmark: "M6 3h12v18l-6-5-6 5z", select: "M4 4h16v16H4zM8 12l3 3 5-6",
   tag: "M4 4h8l9 9-8 8-9-9zM8 8h.01", grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
+  totop: "M5 4h14M12 20V9M7 13l5-5 5 5", tobottom: "M5 20h14M12 4v11M7 11l5 5 5-5",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z", list: "M4 6h16M4 12h16M4 18h16",
 };
 function icon(name) {
@@ -226,7 +227,7 @@ function gate(setup, minPassword) {
 
 const NAV = [
   ["library", "Library", "library", [["library?kind=movie", "Movies"], ["library?kind=show", "TV Shows"]]],
-  ["wanted/needs_fix", "Wanted", "warn", [["wanted/needs_fix", "Needs Fixing"], ["wanted/hardlinked", "Waiting for Torrent"], ["wanted/no_preferred", "Language Not Found"], ["wanted/error", "Errors"]]],
+  ["wanted/needs_fix", "Wanted", "warn", [["wanted/needs_fix", "Needs Fixing"], ["wanted/hardlinked", "Waiting for Torrent"], ["wanted/no_preferred", "Language Not Found"], ["wanted/unlabeled", "Unlabeled Audio"], ["wanted/error", "Errors"]]],
   ["issues", "Issues", "issues", [["issues", "Open"], ["issues?filter=attention", "Needs You"], ["issues?filter=done", "Done"]]],
   ["queue", "Activity", "activity", [["queue", "Queue"], ["history", "History"]]],
   ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/issues", "Issues"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
@@ -689,7 +690,8 @@ async function fileDialog(id) {
     apply.textContent = proposal ? "Fix this file" : "Apply to file";
     apply.disabled = tidy || !!f.job;
   };
-  const row = (t) => h("div", { class: "track" }, h("span", {}, h("b", {}, langName(t.lang)), " ", [t.codec, channels(t.channels)].filter(Boolean).join(" "),
+  const row = (t) => h("div", { class: "track" }, h("button", { type: "button", class: "btn plain", title: "Listen", "aria-label": `Listen to track ${audio.indexOf(t) + 1}`, onclick: () => listenDialog({ title: f.name, ids: [f.id], tracks: [{ ...t, nth: audio.indexOf(t) }] }) }, icon("play")),
+    h("span", {}, h("b", {}, langName(t.lang)), " ", [t.codec, channels(t.channels)].filter(Boolean).join(" "),
       h("div", { class: "t2" }, [t.title, t.default && "default", t.commentary && "commentary"].filter(Boolean).join(", "))),
     h("select", { "aria-label": "Language", onchange: act(async (e) => {
       if (e.target.value === t.lang) delete retag[t.id]; else retag[t.id] = e.target.value;
@@ -728,57 +730,6 @@ function jobResult(j) {
   return h("span", { class: "st " + ({ failed: "bad", replaced: "wait" }[j.state] || "") }, j.state === "cancelled" ? "Cancelled" : j.error);
 }
 
-async function queueView(_, p) {
-  const q = await firstPage("queue", p), rows = h("tbody", {});
-  const working = h("div", {});
-  let shownId;
-  const cancel = async (j) => {
-    const auto = j.source !== "manual";
-    if (await confirmDialog("Remove from queue?", `${j.label} stays as it is.${auto ? " The file will also be ignored from now on, so the next scan doesn't add it again. You can monitor it again from its details." : ""}`, "Remove", true)) {
-      await api(`queue/${j.id}`, "DELETE");
-      await poll();
-      render(true);
-    }
-  };
-  let parts;
-  const draw = ({ current: c, paused, queued }) => {
-    if (!c) {
-      shownId = null;
-      working.replaceChildren(h("div", { class: "card" }, h("h2", {}, paused ? "Paused" : queued ? "Starting" : "Nothing to fix right now"),
-        h("p", { class: "dim" }, paused ? "Nothing new starts until you resume." : queued ? "The next file is about to start." : `Files show up here while they are being fixed. Last scan ${ago(status.scan.last)}.`)));
-      return;
-    }
-    if (shownId !== c.id) { // build once per job, then only move the numbers, so the bar animates
-      shownId = c.id;
-      parts = { bar: bar(0, true), text: h("span", { class: "num grow" }), phase: h("span", { class: "dim" }) };
-      working.replaceChildren(h("div", { class: "card working" },
-        h("div", { class: "row" }, h("a", { class: "grow", href: `#/title/${c.title_id}` }, h("h2", {}, c.label)), parts.phase,
-          h("button", { class: "btn danger", onclick: act(() => cancel(c)) }, "Cancel")),
-        order(c.before), parts.bar, h("div", { class: "row" }, parts.text), h("p", { class: "path" }, c.path)));
-    }
-    parts.bar.firstChild.style.transform = `scaleX(${fraction(c)})`;
-    parts.phase.textContent = c.phase;
-    parts.text.textContent = `${bytes(c.done)} of ${bytes(c.total)}` + (c.rate ? `, ${bytes(c.rate)}/s` : "") + (c.eta != null && c.phase === "Remuxing" ? `, ${duration(c.eta)} left` : "");
-  };
-  draw(status);
-  return {
-    live: () => !rows.querySelector(".pick:checked"), onStatus: draw, tools: [tool(status.paused ? "play" : "pause", status.paused ? "Resume" : "Pause Queue", async () => { await api("queue/pause", "POST", { paused: !status.paused }); if (!status.paused && status.current) toast("The current file finishes first", "info"); await poll(); render(true); }),
-      q.items.length > 0 && tool("x", "Remove Selected", async () => {
-        const ids = [...rows.querySelectorAll(".pick:checked")].map((b) => Number(b.value));
-        if (!ids.length) throw new Error("Select some files first.");
-        if (!await confirmDialog(`Remove ${plural(ids.length, "File")}`, "The files stay as they are. Those that were added automatically are also no longer monitored, so the next scan doesn't add them again.", "Remove", true)) return;
-        toast(`${plural((await api("queue/remove", "POST", { ids })).count, "file")} removed from the queue`);
-        await poll();
-        render(true);
-      })], nodes: [
-      working,
-      q.items.length > 0 && h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "markcell" }, h("input", { type: "checkbox", "aria-label": "Select all that are shown", onchange: (e) => rows.querySelectorAll(".pick").forEach((b) => { b.checked = e.target.checked; }) })), ["Up next", "Current order", "Added by", "Size", ""].map((x) => h("th", {}, x)))),
-        rows)),
-      q.items.length > 0 && endless(q, { path: "queue", params: p, box: rows, end: (x) => `${plural(x.total, "file")} waiting`, draw: (j) => h("tr", {}, h("td", { class: "markcell" }, h("input", { type: "checkbox", class: "pick", value: String(j.id), "aria-label": `Select ${j.label}` })), h("td", {}, h("a", { href: `#/title/${j.title_id}`, class: "name" }, j.label), h("div", { class: "path" }, j.path.split("/").pop())), h("td", {}, order(j.before)),
-          h("td", { class: "nowrap" }, SOURCE[j.source]), h("td", { class: "num nowrap" }, bytes(j.size)), h("td", { class: "right" }, h("button", { class: "btn plain", "aria-label": `Remove ${j.label}`, title: "Remove", onclick: act(() => cancel(j)) }, icon("x")))) })],
-  };
-}
-
 async function historyView(_, p) {
   const r = await firstPage("history", p), rows = h("tbody", {});
   const go = (c) => { location.hash = url("history", { ...p, ...c }); };
@@ -801,7 +752,7 @@ function browser(agent) {
 
 // ---- routing ----
 
-const VIEWS = { library: libraryView, title: titleView, wanted: (page) => wantedView(page), issues: (arg, p) => issuesView(arg, p), queue: queueView, history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
+const VIEWS = { library: libraryView, title: titleView, wanted: (page, p) => (page === "unlabeled" ? unlabeledView(p) : wantedView(page)), issues: (arg, p) => issuesView(arg, p), queue: (_, p) => queueView(_, p), history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
 
 async function render(quiet) {
   const [path, query] = location.hash.replace(/^#\/?/, "").split("?");

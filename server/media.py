@@ -1,5 +1,5 @@
 """Everything that touches a media file: reading tracks, deciding the order, and the lossless remux."""
-import json, os, re, shutil, subprocess, tempfile, time
+import io, json, os, re, shutil, subprocess, tempfile, time, wave
 
 TMP = ".audiofix-"  # from the old name, so that leftovers of earlier versions are still recognized
 
@@ -238,6 +238,100 @@ def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=
     finally:
         if os.path.lexists(tmp):
             os.remove(tmp)
+
+
+def relabel(path, info, languages):
+    """Write languages into the audio tracks of `path` without rewriting the file. Only a few bytes in its header change, so
+    this takes a moment whatever its size. -> the new probe(), or None if this file needs a full remux instead."""
+    audio = audio_of(info["tracks"])
+    nth = {i: languages[t["id"]] for i, t in enumerate(audio) if t["id"] in languages}
+    if os.path.islink(path) or len(nth) != len(languages):
+        return None
+    expected = [{**t, "lang": languages.get(t["id"], t["lang"])} for t in info["tracks"]]
+    if path.lower().endswith(".mkv"):
+        edit = lambda langs: run(["mkvpropedit", path, *[x for i, code in langs.items() for x in ("--edit", f"track:a{i + 1}", "--set", f"language={code}")]], ok=(0, 1))
+        undo = lambda: edit({i: audio[i]["lang"] for i in nth})
+        edit(nth)
+    else:
+        with open(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)), "r+b", buffering=0) as f:
+            places = _mp4_languages(f)
+            if len(places) != len(audio) or any(places[i] is None for i in nth):
+                return None
+            before = {}
+            for i in nth:
+                f.seek(places[i])
+                before[i] = f.read(2)
+
+            def put(values):
+                for i, value in values.items():
+                    f.seek(places[i])
+                    f.write(value)
+                os.fsync(f.fileno())
+            put({i: sum((ord(c) - 0x60) << s for c, s in zip(code, (10, 5, 0))).to_bytes(2, "big") for i, code in nth.items()})
+            try:
+                new = probe(path)
+            except Exception:
+                new = None
+            if not new or new["tracks"] != expected:
+                put(before)
+                raise RuntimeError("the language could not be written; the file is as it was")
+            return new
+    new = probe(path)
+    if new["tracks"] != expected:
+        undo()
+        raise RuntimeError("the language could not be written; the old label was put back")
+    return new
+
+
+def _mp4_languages(f):
+    """Where the two bytes with the language of each audio track are in an MP4, in track order. None for a track that also
+    has the newer extended language box, which players may prefer."""
+    size = os.fstat(f.fileno()).st_size
+
+    def boxes(start, end):
+        while start + 8 <= end:
+            f.seek(start)
+            head = f.read(16)
+            length, kind, begin = int.from_bytes(head[:4], "big"), head[4:8], start + 8
+            if length == 1:
+                length, begin = int.from_bytes(head[8:16], "big"), start + 16
+            elif length == 0:
+                length = end - start
+            if length < begin - start or start + length > end:
+                return  # not a structure we understand
+            yield kind, begin, start + length
+            start += length
+
+    def inside(kind, start, end):
+        return [(a, b) for k, a, b in boxes(start, end) if k == kind]
+    found = []
+    for moov in inside(b"moov", 0, size):
+        for trak in inside(b"trak", *moov):
+            for mdia in inside(b"mdia", *trak):
+                parts = {k: a for k, a, _ in boxes(*mdia)}
+                if b"hdlr" not in parts or b"mdhd" not in parts:
+                    continue
+                f.seek(parts[b"hdlr"] + 8)
+                if f.read(4) != b"soun":
+                    continue
+                f.seek(parts[b"mdhd"])
+                found.append(None if b"elng" in parts else parts[b"mdhd"] + (32 if f.read(1) == b"\x01" else 20))
+    return found
+
+
+def sample(path, nth, start, seconds=20):
+    """A short clip of one audio track as a WAV file, to hear which language it is."""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *SAFE_INPUT, "-ss", f"{start:.1f}", "-i", path, "-map", f"0:a:{int(nth)}", "-t", str(seconds),
+                        "-ac", "1", "-ar", "22050", "-f", "s16le", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    if not r.stdout:
+        raise RuntimeError(r.stderr.decode("utf-8", "replace").strip()[-200:] or "there is no sound at this point")
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(22050)
+        w.writeframes(r.stdout)
+    return out.getvalue()
 
 
 def _verify(old, full, audio, new, new_size, old_size):

@@ -1,5 +1,5 @@
 """SQLite storage. One connection per thread, autocommit, WAL."""
-import contextlib, os, sqlite3, threading, time
+import contextlib, json, os, sqlite3, threading, time
 
 _local = threading.local()
 _path = None
@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS titles(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNI
 CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title_id INTEGER REFERENCES titles(id),
   season INTEGER, episode INTEGER, size INTEGER, mtime REAL, nlink INTEGER, duration REAL, tracks TEXT,
   status TEXT NOT NULL DEFAULT 'new', detail TEXT, tries INTEGER NOT NULL DEFAULT 0, monitored INTEGER NOT NULL DEFAULT 1,
-  manual INTEGER NOT NULL DEFAULT 0, checked REAL, fixed_at REAL, added REAL);
+  manual INTEGER NOT NULL DEFAULT 0, checked REAL, fixed_at REAL, added REAL, unlabeled INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS media_title ON media(title_id);
 CREATE INDEX IF NOT EXISTS media_status ON media(status);
 CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, events TEXT NOT NULL,
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, type TEXT NOT NULL, 
   api_key TEXT NOT NULL, path_map TEXT NOT NULL, added REAL);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, media_id INTEGER, path TEXT NOT NULL, label TEXT, title_id INTEGER,
   state TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, request TEXT, size INTEGER,
-  before TEXT, after TEXT, error TEXT, created REAL, started REAL, finished REAL);
+  before TEXT, after TEXT, error TEXT, created REAL, started REAL, finished REAL, rank INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active ON jobs(media_id) WHERE state IN ('queued', 'running');
 CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY, service INTEGER NOT NULL, ref INTEGER NOT NULL, type TEXT NOT NULL, kind TEXT NOT NULL,
   tmdb INTEGER, tvdb INTEGER, season INTEGER, episode INTEGER, label TEXT, who TEXT, text TEXT, title_id INTEGER, status TEXT NOT NULL,
@@ -76,6 +76,11 @@ def transaction():
         raise
 
 
+def unlabeled(tracks):
+    """How many audio tracks don't say which language they are."""
+    return sum(t["type"] == "audio" and t["lang"] == "und" for t in tracks)
+
+
 def init(path):
     """Open (or create) the database. Returns True if it was used by the pre-GUI version and has just been upgraded."""
     global _path
@@ -90,6 +95,14 @@ def init(path):
     for column, kind in (("tmdb", "INTEGER"), ("tvdb", "INTEGER"), ("original", "TEXT"), ("requested_by", "TEXT"), ("seasons_off", "TEXT")):  # new in 2.3
         if column not in have:
             run(f"ALTER TABLE titles ADD COLUMN {column} {kind}")
+    if "rank" not in {r["name"] for r in rows("PRAGMA table_info(jobs)")}:  # new in 3.1
+        run("ALTER TABLE jobs ADD COLUMN rank INTEGER")
+    if "unlabeled" not in {r["name"] for r in rows("PRAGMA table_info(media)")}:  # new in 3.1
+        with transaction():
+            run("ALTER TABLE media ADD COLUMN unlabeled INTEGER NOT NULL DEFAULT 0")
+            for m in rows("SELECT id, tracks FROM media WHERE tracks LIKE '%\"und\"%'"):
+                run("UPDATE media SET unlabeled=? WHERE id=?", unlabeled(json.loads(m["tracks"])), m["id"])
+    run("CREATE INDEX IF NOT EXISTS media_unlabeled ON media(unlabeled) WHERE unlabeled>0")
     if upgraded:  # old rows have no track details, so the next scan re-reads each file; "fixed" history is kept
         run("INSERT OR IGNORE INTO media(path, size, mtime, status, checked, fixed_at, added) "
             "SELECT path, size, mtime, 'new', checked, CASE status WHEN 'fixed' THEN checked END, ? FROM files", time.time())

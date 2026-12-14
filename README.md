@@ -28,7 +28,11 @@ that right after installing.
 - **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
 - **Wanted:** single files that need fixing, wait for a torrent, lack your language or have errors, with actions for many at once.
 - **Issues:** what people reported in Seerr, what is being done about it and what needs you.
-- **Activity:** live progress, speed and time left for the current file, the queue, pause, cancel, and history.
+- **Unlabeled Audio** (under Wanted): tracks that Plex shows as Unknown, with a suggested language and the reason for it. Press
+  **Listen** to hear a short clip. Nothing is written until you set it. If only the label changes, a few bytes in the file are
+  edited and checked, which takes a moment; files shared with a torrent get their own copy instead.
+- **Activity:** live progress, speed and time left for the current file, pause, cancel, and history. Drag files in the queue to
+  change their order, or select some (Shift selects a range) and move them to the top or bottom.
 - **Settings:** laid out like Sonarr: Media Management (root folders, dry run), Profiles (languages), Connect (Plex, the
   Sonarr/Radarr webhook, notifications), General (sign-in, API key, log level, backups) and UI (theme, dates).
 - **System:** health, disk space, scheduled tasks you can run by hand, backups, updates and events.
