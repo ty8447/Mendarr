@@ -24,8 +24,10 @@ that right after installing.
 
 - **Library:** posters or a table, search, and filters such as Needs fixing or Errors. Open a title to see every
   file's audio tracks in playing order.
-- **Categories:** your own tabs next to Movies and TV Shows, made from folders, for example only Broadway or only Masterclass.
-  Press **Categories** in the library. They can be kept out of Movies and TV Shows; Library always shows everything.
+- **Tabs:** link Movies, TV Shows and tabs of your own to as many folders as you want, for example one for Broadway and one for
+  Masterclass. Press **Tabs** in the library, or see Settings > Media Management. Without folders, Movies and TV Shows show
+  everything of their kind. **Keep Separate** leaves a tab's titles out of those two. Library always shows everything.
+- **Courses:** numbered lessons in numbered folders (`Course/2. Basics/1 Intro.mp4`) are one title with chapters.
 - **Per title:** different preferred languages (for example Japanese for one anime), or stop monitoring it.
 - **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
 - **Wanted:** single files that need fixing, wait for a torrent, lack your language or have errors, with actions for many at once.

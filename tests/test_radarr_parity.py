@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 from test_mendarr import Case, make
-from server import backup, categories, config, connections, db, logfiles
+from server import backup, categories, config, connections, db, logfiles, media
 import server.web as web
 
 STATIC = web.STATIC
@@ -338,6 +338,49 @@ class Proxy(Case):
         self.assertTrue(config.save({"certificate_validation": "disabled"}))
 
 
+class Courses(Case):
+    def describe(self, path, root="/data/media/courses"):
+        d = media.describe(path, [root])
+        return d["name"], d["kind"], d["season"], d["chapter"]
+
+    def test_only_courses(self):
+        at = "/data/media/courses/After Effects/"
+        self.assertEqual(self.describe(at + "10. Rotoscoping/1  Make a Selection.mp4"), ("After Effects", "show", 10, "10. Rotoscoping"))
+        self.assertEqual(self.describe(at + "03 - Light/02 - Shadows.mp4"), ("After Effects", "show", 3, "03 - Light"))
+        for path, name in ((at + "10. Rotoscoping/Notes.mp4", "10. Rotoscoping"), ("/data/media/courses/10. Rotoscoping/1 a.mp4", "10. Rotoscoping"),
+                           ("/data/media/courses/Bond/01. Dr No (1962)/01 Dr No.mkv", "01. Dr No"), ("/data/media/courses/Bond/1. Dr No/007 Dr No (1962).mkv", "1. Dr No"),
+                           ("/data/media/courses/movies/10. Film/1 a.mkv", "10. Film"), ("/data/media/courses/Shows/9-1-1 (2018)/9-1-1 S01E01.mkv", "9-1-1")):
+            got = self.describe(path)
+            self.assertEqual((got[0], got[3]), (name, None), path)
+
+    def test_chapters_become_one_title(self):
+        files = {k: make(self.file("After Effects", *k.split("/")), ["eng"]) for k in ("2. Basics/1 Intro.mkv", "2. Basics/10 End.mkv", "2. Basics/2 Next.mkv", "10. Masks/1 Mask.mkv", "Welcome.mkv")}
+        self.scan()
+        c = self.client()
+        shown = lambda: [(t["name"], t["kind"], t["files"]) for t in c.get("/api/titles").json["items"]]
+        self.assertEqual(shown(), [("After Effects", "show", 5)])
+        one = c.get("/api/titles/%d" % c.get("/api/titles").json["items"][0]["id"]).json
+        self.assertEqual(one["chapters"], {"2": "2. Basics", "10": "10. Masks"})
+        self.assertEqual([f["name"] for f in one["files"]], ["1 Intro.mkv", "2 Next.mkv", "10 End.mkv", "1 Mask.mkv", "Welcome.mkv"])
+        # How 3.2 stored it: a title per chapter, one of them not monitored.
+        with db.transaction():
+            for n, name in ((2, "2. Basics"), (10, "10. Masks")):
+                t = db.run("INSERT INTO titles(path, name, kind, monitored, languages) VALUES(?,?,'movie',?,?)", self.file("After Effects", name), name, int(n == 2), '["ger"]').lastrowid
+                db.run("UPDATE media SET title_id=?, season=NULL WHERE season=?", t, n)
+                db.run("INSERT INTO jobs(path, title_id, state, source) VALUES(?,?,'done','scan')", self.file("After Effects", name, "1 x.mkv"), t)
+            db.run("DELETE FROM media WHERE path=?", files["Welcome.mkv"])
+            db.run("DELETE FROM titles WHERE name='After Effects'")
+        self.assertEqual(len(shown()), 2)
+        self.engine.enforce_folders()
+        self.assertEqual(shown(), [("After Effects", "show", 4)])
+        t = db.one("SELECT * FROM titles WHERE name='After Effects'")
+        self.assertEqual((t["monitored"], t["languages"], t["seasons_off"]), (1, '["ger"]', "[10]"))
+        self.assertEqual(db.value("SELECT monitored FROM media WHERE path=?", files["10. Masks/1 Mask.mkv"]), 0)
+        self.assertEqual((db.value("SELECT COUNT(*) FROM titles"), db.value("SELECT COUNT(*) FROM jobs WHERE title_id=?", t["id"])), (1, 2))
+        self.engine.run_scan()
+        self.assertEqual(shown(), [("After Effects", "show", 5)])
+
+
 class Categories(Case):
     def setUp(self):
         super().setUp()
@@ -363,7 +406,7 @@ class Categories(Case):
         r = self.c.get(f"/api/titles?category={b}").json
         self.assertEqual((r["filters"]["all"]["titles"], r["letters"]), (1, {"C": 0}))
         self.c.post("/api/categories/order", json=dict(ids=[both, b]))
-        self.assertEqual([x["name"] for x in self.c.get("/api/categories").json], ["Both", "Broadway"])
+        self.assertEqual([x["name"] for x in self.c.get("/api/categories").json if not x["kind"]], ["Both", "Broadway"])
         self.assertEqual(self.c.put(f"/api/categories/{b}", json=dict(name="Shows", folders=[self.file("courses")], separate=False)).status_code, 200)
         self.assertEqual(self.names(f"category={b}"), ["Cooking"])
         self.assertEqual(self.c.delete(f"/api/categories/{b}").status_code, 200)
@@ -383,7 +426,29 @@ class Categories(Case):
         save("Broadway", "broadway"), save("Both", "broadway", "courses")
         self.assertEqual(save("both", "courses").status_code, 400)  # the name is taken
         self.c.put("/api/settings", json={"changes": {"media_dirs": [self.file("movies"), self.file("courses")]}})
-        self.assertEqual([(c["name"], c["folders"]) for c in categories.all()], [("Both", [self.file("courses")])])
+        self.assertEqual([(c["name"], c["folders"]) for c in categories.all() if not c["kind"]], [("Both", [self.file("courses")])])
+
+    def test_movies_and_tv_shows_can_be_linked(self):
+        movies, shows = self.c.get("/api/categories").json
+        self.assertEqual([movies["name"], movies["folders"], shows["name"]], ["Movies", [], "TV Shows"])
+        link = lambda *f: self.c.put(f"/api/categories/{movies['id']}", json=dict(folders=[self.file(x) for x in f])).status_code
+        self.assertEqual(link("movies", "courses"), 200)
+        self.assertEqual(self.names("kind=movie"), ["Alpha", "Cooking"])  # what is in the folders, whatever kind it is
+        self.assertEqual(self.names("kind=show"), ["Cooking"])
+        self.assertEqual(self.c.put(f"/api/categories/{movies['id']}", json=dict(folders=["/etc"])).status_code, 400)
+        # A separate tab stays out, unless it is linked on purpose.
+        self.c.post("/api/categories", json=dict(name="Own", folders=[self.file("movies", "Alpha (2000)"), self.file("broadway")], separate=True))
+        self.assertEqual(self.names("kind=movie"), ["Cooking"])
+        self.assertEqual(link("broadway"), 200)
+        self.assertEqual(self.names("kind=movie"), ["Cats"])
+        self.c.put("/api/settings", json={"changes": {"media_dirs": [self.file("movies")]}})  # back to every movie
+        self.assertEqual(categories.all()[0]["folders"], [])
+        self.assertEqual(self.c.delete(f"/api/categories/{movies['id']}").status_code, 200)
+        self.assertEqual([c["name"] for c in categories.all()][:2], ["Movies", "TV Shows"])  # these two always stay
+        self.assertEqual(self.c.post("/api/categories", json=dict(name="movies", folders=[self.file("movies")])).status_code, 400)
+        self.c.post("/api/categories/order", json=dict(ids=[shows["id"], movies["id"]]))
+        db.init(db._path)
+        self.assertEqual([c["kind"] for c in categories.all() if c["kind"]], ["show", "movie"])
 
     def test_every_sort(self):
         for sort in web.SORTS:
