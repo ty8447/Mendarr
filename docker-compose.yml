@@ -17,7 +17,7 @@ services:
       - TZ=America/New_York
       - PUID=99                               # user and group that own your media (Unraid: 99 and 100)
       - PGID=100
-      # Everything below except TRUSTED_PROXIES can also be changed in the web UI, which then takes priority.
+      # Everything below can also be changed in the web UI, which then takes priority.
       - MEDIA_DIRS=/data/media
       - PREFERRED_LANGUAGES=eng
       - DRY_RUN=true                          # turn off here or in the web UI once the library looks right

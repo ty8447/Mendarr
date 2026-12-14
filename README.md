@@ -16,7 +16,7 @@ How it runs on its own:
 - **Everything else:** an hourly scan picks up new or changed files (the first run covers the whole library).
 - **Seeding torrents:** files hardlinked to qBittorrent are left alone until the torrent is removed
   (qui share limits, cleanuperr, manual), then fixed on the next scan automatically.
-- **Plex:** asked to rescan each fixed folder. Optional Discord, Telegram, ntfy or webhook notifications.
+- **Plex:** asked to rescan each fixed folder. Optional notifications by email, Discord, Telegram, ntfy, Pushover, Slack and 14 other services.
 
 ## Web UI
 Open `http://<UNRAID-IP>:8787`. The first visit asks you to create the one account that protects it, so do
@@ -24,6 +24,8 @@ that right after installing.
 
 - **Library:** posters or a table, search, and filters such as Needs fixing or Errors. Open a title to see every
   file's audio tracks in playing order.
+- **Categories:** your own tabs next to Movies and TV Shows, made from folders, for example only Broadway or only Masterclass.
+  Press **Categories** in the library. They can be kept out of Movies and TV Shows; Library always shows everything.
 - **Per title:** different preferred languages (for example Japanese for one anime), or stop monitoring it.
 - **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
 - **Wanted:** single files that need fixing, wait for a torrent, lack your language or have errors, with actions for many at once.
@@ -34,12 +36,17 @@ that right after installing.
 - **Activity:** live progress, speed and time left for the current file, pause, cancel, and history. Drag files in the queue to
   change their order, or select some (Shift selects a range) and move them to the top or bottom.
 - **Settings:** laid out like Sonarr: Media Management (root folders, dry run), Profiles (languages), Connect (Plex, the
-  Sonarr/Radarr webhook, notifications), General (sign-in, API key, log level, backups) and UI (theme, dates).
-- **System:** health, disk space, scheduled tasks you can run by hand, backups, updates and events.
+  Sonarr/Radarr webhook, notifications), General (host, security, proxy, logging, updates, backups) and UI (language, theme, dates).
+- **System:** health, disk space, scheduled tasks you can run by hand, backups, updates, events and log files to download.
 
 Press `?` for keyboard shortcuts.
 
 Posters come from Plex, Jellyfin or Emby when connected, or from `poster.jpg` in the title's folder.
+
+### Language of the interface
+Settings > UI, or the icon next to your name: English, Spanish, French or German. **Auto** follows the browser. To add one, copy
+`server/static/lang/es.json` to a file named after its code (such as `it.json`), and translate the texts on the right. Details of
+errors, the event log and some messages are only in English.
 
 ### Language ranking
 Settings > Profiles holds a list you put in order by dragging. Each file's tracks are put in that order, skipping languages it
@@ -132,18 +139,30 @@ mapping is needed. If they use `/tv` or `/movies`, set the path map to `/tv:/dat
 - Tokens, API keys and notification secrets are never sent back to the browser, and a saved one is only sent to the address it was
   saved for. Backups do contain them.
 - The API key only opens the webhook and `GET /api/summary` (counts for dashboards such as Homepage, header `X-Api-Key`).
+- **Allowed Networks** (Settings > General, `ALLOWED_NETWORKS`) limits which devices get an answer at all, for example
+  `192.168.1.0/24`. Include Sonarr, Radarr and Seerr. If you lock yourself out, run
+  `docker exec mendarr python3 /app/mendarr.py reset-access`.
+- **Trusted Proxies** (`TRUSTED_PROXIES`) are the only ones believed about who is visiting. Entering everyone is refused.
+- **Certificate Validation** is on for everything. It can only be turned off for addresses in your own network.
+- An outgoing **Proxy** only carries https, as a sealed tunnel, so it never sees a key. Your own network is always reached directly.
+- **Log files** (`/config/logs`) leave out keys and passwords, and forget files of a root folder that you remove.
+- **Backup Folder** can't be a media folder, because backups contain keys.
 - **Allowed Hosts** (Settings > General, `ALLOWED_HOSTS`) limits the names and addresses the app answers to, which stops other web
   sites from posing as it. Include the ones Sonarr and Radarr use for the webhook.
 - Once a day it asks GitHub whether there is a newer version. Turn that off with **Check for Updates** (`CHECK_UPDATES=false`).
 - Traffic on port 8787 is plain HTTP. To reach it from outside your network, use a VPN or put it behind an HTTPS reverse
-  proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set `TRUSTED_PROXIES` to the proxy's
+  proxy (Nginx Proxy Manager, SWAG, Caddy) instead of forwarding the port, and set **Trusted Proxies** to the proxy's
   address so sign-in limits see real visitors and cookies are marked `Secure`.
 - Forgot the password? `docker exec -it mendarr python3 /app/mendarr.py reset-password`
 
 ## Settings
 Container variables are the starting values. Anything you save in the web UI takes priority over its variable, and Settings
-shows where the two differ. `NOTIFY_URL` is turned into a connection under Settings > Connect once. Ranking variables: `FOLDER_LANGUAGES` (`/data/media/anime=jpn,eng;/data/media/kids=spa`), `SAME_LANGUAGE` (file, most, fewest), `COMMENTARY_LAST`, `UNTAGGED_LANGUAGE`. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `TRUSTED_PROXIES`, `EXTENSIONS`,
-`WEBHOOK_PORT` (0 = no web UI or webhook).
+shows where the two differ. `NOTIFY_URL` is turned into a connection under Settings > Connect once. Ranking variables: `FOLDER_LANGUAGES` (`/data/media/anime=jpn,eng;/data/media/kids=spa`), `SAME_LANGUAGE` (file, most, fewest), `COMMENTARY_LAST`, `UNTAGGED_LANGUAGE`. Only in the container: `TZ`, `PUID`, `PGID`, `UMASK`, `EXTENSIONS`,
+`BIND_ADDRESS`, `WEBHOOK_PORT` (0 = no web UI or webhook).
+
+Other variables, named after their setting: `SET_PERMISSIONS`, `CHMOD_FILES`, `CHOWN_GROUP`, `MIN_FREE_SPACE_GB`, `URL_BASE`, `INSTANCE_NAME`, `APPLICATION_URL`,
+`SESSION_HOURS`, `SESSION_DAYS`, `LOGIN_ATTEMPTS`, `PROXY_ENABLED`, `PROXY_HOST`, `PROXY_PORT`, `PROXY_USERNAME`, `PROXY_PASSWORD`, `PROXY_IGNORED`,
+`LOG_SIZE_LIMIT`, `BACKUP_FOLDER`, `UI_LANGUAGE`.
 
 ## Command line (optional)
 ```bash

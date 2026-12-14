@@ -10,7 +10,7 @@ async function queueView(_, p) {
   for (const id of queuePicks) if (!present.has(id)) queuePicks.delete(id);
   const cancel = async (j) => {
     const auto = j.source !== "manual";
-    if (await confirmDialog("Remove from queue?", `${j.label} stays as it is.${auto ? " The file will also be ignored from now on, so the next scan doesn't add it again. You can monitor it again from its details." : ""}`, "Remove", true)) {
+    if (await confirmDialog("Remove from queue?", L`${j.label} stays as it is.${auto ? " The file will also be ignored from now on, so the next scan doesn't add it again. You can monitor it again from its details." : ""}`, "Remove", true)) {
       await api(`queue/${j.id}`, "DELETE");
       await poll();
       render(true);
@@ -23,20 +23,20 @@ async function queueView(_, p) {
     if (!c) {
       shownId = null;
       working.replaceChildren(h("div", { class: "card" }, h("h2", {}, paused ? "Paused" : queued ? "Starting" : "Nothing to fix right now"),
-        h("p", { class: "dim" }, paused ? "Nothing new starts until you resume." : queued ? "The next file is about to start." : `Files show up here while they are being fixed. Last scan ${ago(status.scan.last)}.`)));
+        h("p", { class: "dim" }, paused ? "Nothing new starts until you resume." : queued ? "The next file is about to start." : L`Files show up here while they are being fixed. Last scan ${ago(status.scan.last)}.`)));
       return;
     }
     if (shownId !== c.id) { // build once per job, then only move the numbers, so the bar animates
       shownId = c.id;
       parts = { bar: bar(0, true), text: h("span", { class: "num grow" }), phase: h("span", { class: "dim" }) };
       working.replaceChildren(h("div", { class: "card working" },
-        h("div", { class: "row" }, h("a", { class: "grow", href: `#/title/${c.title_id}` }, h("h2", {}, c.label)), parts.phase,
+        h("div", { class: "row" }, h("a", { class: "grow", href: `#/title/${c.title_id}` }, h("h2", {}, txt(c.label))), parts.phase,
           h("button", { class: "btn danger", onclick: act(() => cancel(c)) }, "Cancel")),
         order(c.before), parts.bar, h("div", { class: "row" }, parts.text), h("p", { class: "path" }, c.path)));
     }
     parts.bar.firstChild.style.transform = `scaleX(${fraction(c)})`;
-    parts.phase.textContent = c.phase;
-    parts.text.textContent = `${bytes(c.done)} of ${bytes(c.total)}` + (c.rate ? `, ${bytes(c.rate)}/s` : "") + (c.eta != null && c.phase === "Remuxing" ? `, ${duration(c.eta)} left` : "");
+    parts.phase.textContent = tr(c.phase);
+    parts.text.textContent = L`${bytes(c.done)} of ${bytes(c.total)}` + (c.rate ? `, ${bytes(c.rate)}/s` : "") + (c.eta != null && c.phase === "Remuxing" ? L`, ${duration(c.eta)} left` : "");
   };
   draw(status);
 
@@ -49,14 +49,14 @@ async function queueView(_, p) {
     try { await api("queue/move", "POST", body); if (said) toast(said); } finally { queueBusy = false; await poll(); await render(true); }
     if (focus) document.querySelector(`.queue tr[data-id="${focus}"] .grip`)?.focus();
   };
-  const moveTo = (to) => act(() => send({ ids: [...queuePicks], to }, `${plural(queuePicks.size, "file")} moved to the ${to}`));
+  const moveTo = (to) => act(() => send({ ids: [...queuePicks], to }, L`${plural(queuePicks.size, "file")} moved to the ${to}`));
   const actions = [
     h("button", { class: "btn", onclick: moveTo("top") }, icon("totop"), "Move to Top"),
     h("button", { class: "btn", onclick: moveTo("bottom") }, icon("tobottom"), "Move to Bottom"),
     h("button", { class: "btn danger", onclick: act(async () => {
       const ids = [...queuePicks];
-      if (!await confirmDialog(`Remove ${plural(ids.length, "File")}`, "The files stay as they are. Those that were added automatically are also no longer monitored, so the next scan doesn't add them again.", "Remove", true)) return;
-      toast(`${plural((await api("queue/remove", "POST", { ids })).count, "file")} removed from the queue`);
+      if (!await confirmDialog(L`Remove ${plural(ids.length, "File")}`, "The files stay as they are. Those that were added automatically are also no longer monitored, so the next scan doesn't add them again.", "Remove", true)) return;
+      toast(L`${plural((await api("queue/remove", "POST", { ids })).count, "file")} removed from the queue`);
       queuePicks.clear();
       await poll();
       render(true);
@@ -70,7 +70,7 @@ async function queueView(_, p) {
     const n = queuePicks.size;
     all.checked = n > 0 && n === q.ids.length;
     all.indeterminate = n > 0 && !all.checked;
-    count.textContent = n ? `${plural(n, "file")} selected` : "Drag files to change their order, or select some to move them together.";
+    count.textContent = n ? L`${plural(n, "file")} selected` : tr("Drag files to change their order, or select some to move them together.");
     count.classList.toggle("dim", !n);
     actions.forEach((b) => (b.hidden = !n));
   }
@@ -94,19 +94,19 @@ async function queueView(_, p) {
   };
   const row = (j) => {
     const tr = h("tr", { class: queuePicks.has(j.id) ? "picked" : "", "data-id": String(j.id) },
-      h("td", { class: "gripcell" }, h("button", { type: "button", class: "grip", title: "Drag to reorder", "aria-label": `${j.label}. Use the arrow keys to move it in the queue.`, onkeydown: key(j) }, icon("grip"))),
-      h("td", { class: "markcell" }, h("input", { type: "checkbox", class: "pick", value: String(j.id), checked: queuePicks.has(j.id), "aria-label": `Select ${j.label}`, onclick: pick })),
-      h("td", {}, h("a", { href: `#/title/${j.title_id}`, class: "name", draggable: "false" }, j.label), h("div", { class: "path" }, j.path.split("/").pop())),
-      h("td", {}, order(j.before), j.languages.length > 0 && h("div", { class: "help" }, `Set to ${j.languages.map(langName).join(", ")}`)),
+      h("td", { class: "gripcell" }, h("button", { type: "button", class: "grip", title: "Drag to reorder", "aria-label": L`${j.label}. Use the arrow keys to move it in the queue.`, onkeydown: key(j) }, icon("grip"))),
+      h("td", { class: "markcell" }, h("input", { type: "checkbox", class: "pick", value: String(j.id), checked: queuePicks.has(j.id), "aria-label": L`Select ${j.label}`, onclick: pick })),
+      h("td", {}, h("a", { href: `#/title/${j.title_id}`, class: "name", draggable: "false" }, txt(j.label)), h("div", { class: "path" }, j.path.split("/").pop())),
+      h("td", {}, order(j.before), j.languages.length > 0 && h("div", { class: "help" }, L`Set to ${j.languages.map(langName).join(", ")}`)),
       h("td", { class: "nowrap" }, SOURCE[j.source]), h("td", { class: "num nowrap" }, bytes(j.size)),
-      h("td", { class: "right" }, h("button", { class: "btn plain", "aria-label": `Remove ${j.label}`, title: "Remove", onclick: act(() => cancel(j)) }, icon("x"))));
+      h("td", { class: "right" }, h("button", { class: "btn plain", "aria-label": L`Remove ${j.label}`, title: "Remove", onclick: act(() => cancel(j)) }, icon("x"))));
     tr.addEventListener("pointerdown", (e) => dragRow(e, tr, rows, send));
     return tr;
   };
   const list = q.items.length > 0 && [
     h("div", { class: "pickbar steady" }, count, actions),
     h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "gripcell" }), h("th", { class: "markcell" }, all), ["Up next", "Current order", "Added by", "Size", ""].map((x) => h("th", {}, x)))), rows)),
-    endless(q, { path: "queue", params: p, box: rows, end: (x) => `${plural(x.total, "file")} waiting`, draw: row })];
+    endless(q, { path: "queue", params: p, box: rows, end: (x) => L`${plural(x.total, "file")} waiting`, draw: row })];
   update();
   return {
     queue: true, live: () => !queueBusy, onStatus: draw, nodes: [working, ...(list || [])],
@@ -151,7 +151,7 @@ function dragRow(e, tr, rows, send) {
     if (queuePicks.has(id) && queuePicks.size > 1) {
       group = [...queuePicks];
       for (const x of rows.children) if (x !== tr && queuePicks.has(Number(x.dataset.id))) x.classList.add("tucked");
-      tr.children[2].append(badge = h("span", { class: "label together" }, `${group.length} files together`));
+      tr.children[2].append(badge = h("span", { class: "label together" }, L`${group.length} files together`));
     }
     hold = Math.max(0, Math.min(tr.offsetHeight, startY - tr.getBoundingClientRect().top));
     if (group.length > 1) hold = tr.offsetHeight / 2; // the rows above were folded away

@@ -1,7 +1,7 @@
 """Finds files, decides what needs fixing, and works through the queue one remux at a time."""
 import collections, glob, http.client, json, logging, os, queue, re, shutil, stat, threading, time, urllib.parse
 
-from . import backup, config, connections, db, media, services
+from . import backup, categories, config, connections, db, logfiles, media, services
 from .issues import Repairs
 
 log = logging.getLogger("mendarr")
@@ -131,11 +131,13 @@ class Engine:
             titles = [r["id"] for r in outside("titles") if not db.value("SELECT 1 FROM media WHERE title_id=?", r["id"])]
             for i in titles:
                 db.run("DELETE FROM titles WHERE id=?", i)
+            categories.enforce()
         for i in titles:
             for poster in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(db._path))), "posters", f"{i}-*.jpg")):
                 os.remove(poster)
         if gone:
             log_buffer.forget([r["path"] for r in gone])
+            logfiles.forget([r["path"] for r in gone])
             log.info("removed %d files outside the root folders from the library", len(gone))
 
     def record(self, path, st, info, error=None):
@@ -491,7 +493,9 @@ class Engine:
             if languages and tidy and order == [t["id"] for t in audio] and st.st_nlink == 1:  # a torrent's data must never change in place
                 new = media.relabel(path, info, {int(k): v for k, v in languages.items()})
             if not new:
-                new = media.remux(path, info, order, languages, progress, lambda: self.cancel_id == job["id"] or self.stop.is_set())
+                new = media.remux(path, info, order, languages, progress, lambda: self.cancel_id == job["id"] or self.stop.is_set(),
+                                  config.get("min_free_space_gb") * 1024 ** 3)
+            self.give_permissions(path)
             self.record(path, os.stat(path), new)
             manual = int(wanted(new["tracks"])[0] == "needs_fix")  # automatic rules would undo this choice
             db.run("UPDATE media SET fixed_at=?, tries=0, manual=? WHERE id=?", time.time(), manual, m["id"])
@@ -513,6 +517,15 @@ class Engine:
             self.failed_names.append(f"{job['label']}: {str(e)[:200]}")
         finally:
             self.current = None
+
+    def give_permissions(self, path):
+        if not config.get("set_permissions"):
+            return
+        try:
+            group = config.get("chown_group")
+            media.set_permissions(path, int(config.validate("chmod_files", config.get("chmod_files")), 8), config.group_id(group) if group else None)
+        except (OSError, ValueError) as e:  # the file itself is fine
+            log.warning("could not set the permissions of %s: %s", path, getattr(e, "strerror", None) or e)
 
     def work_one(self):
         """Run the next job. Returns False if there was nothing to do."""
@@ -541,6 +554,8 @@ class Engine:
         if self.reported is not None or problems:
             for message in set(problems) - (self.reported or set()):
                 connections.notify("health", f"{message}. {problems[message]}")
+            for message in (self.reported or set()) - set(problems):
+                connections.notify("restored", f"Solved: {message}.")
         self.reported = set(problems)
 
     # ---- Plex ----
@@ -752,6 +767,10 @@ class Engine:
             self.newer = latest if number(latest) > number(config.VERSION) else None
         except Exception as e:
             log.debug("could not look for updates: %s", connections.explain(e))
+            return connections.explain(e)
+        if self.newer and self.newer != config.internal("told_about_update"):
+            config.set_internal("told_about_update", self.newer)
+            connections.notify("update", f"Version {self.newer} is available.")
 
     def _housekeeping(self):
         if not config.get("check_updates"):
