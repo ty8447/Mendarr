@@ -805,11 +805,12 @@ class Engine:
             self.to_hear, self.hearing = [], None
 
     def run_detect(self, media_id):
-        m = db.one("SELECT path, tracks, duration FROM media WHERE id=? AND status!='error'", media_id)
+        """Listen to the tracks without a language, or to every track when no label in the file is in the ranking: one may be wrong."""
+        m = db.one("SELECT path, tracks, duration, status FROM media WHERE id=? AND status!='error'", media_id)
         if not m or not config.allowed(m["path"]):
             return
         for nth, t in enumerate(media.audio_of(json.loads(m["tracks"] or "[]"))):
-            if t["lang"] != "und":
+            if t["lang"] != "und" and m["status"] != "no_preferred":
                 continue
             found = hearing.listen(m["path"], nth, m["duration"], lambda: self.hearing != media_id)
             if found is None:

@@ -1,11 +1,11 @@
 """Settings. Effective value = saved in the web UI, else the container variable, else the default."""
-import glob, ipaddress, json, os, re, secrets
+import glob, ipaddress, json, logging, os, re, secrets
 from urllib.parse import urlsplit
 
 from . import db
 from .media import LANGUAGES, norm, plan
 
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 
 ORIGINAL = "original"  # in a ranking: the language the title was made in, as known by Sonarr or Radarr
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
@@ -46,6 +46,9 @@ SETTINGS = {
     "webhook_require_key": ("WEBHOOK_REQUIRE_KEY", "true", _bool),
     "issues_auto": ("REPAIR_ISSUES", "false", _bool),
     "issue_types": ("ALLOWED_ISSUE_TYPES", "video,audio,subtitles", lambda s: [x.lower() for x in _csv(s)]),
+    "issues_approval": ("APPROVE_ISSUES", "false", _bool),
+    "issue_rules": ("ISSUE_RULES", "", lambda s: _rules(s)),
+    "issues_auto_limit": ("REPAIRS_PER_DAY", "0", int),
     "issues_close": ("AUTOCLOSE_ISSUES", "true", _bool),
     "issues_whole_show": ("ALLOW_SERIES_SCOPE", "false", _bool),
     "issues_poll_minutes": ("POLL_MINUTES", "10", int),
@@ -89,7 +92,7 @@ SECRET = {"plex_token", "proxy_password"}
 BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
 NUMBERS = {"interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
            "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days"),
-           "issues_poll_minutes": (1, 1440, "minutes"), "issues_retry_hours": (1, 720, "hours"), "issues_max_searches": (1, 20, "searches"),
+           "issues_poll_minutes": (1, 1440, "minutes"), "issues_retry_hours": (1, 720, "hours"), "issues_max_searches": (1, 20, "searches"), "issues_auto_limit": (0, 1000, "repairs"),
            "min_free_space_gb": (0, 100_000, "gigabytes"), "log_size_limit": (1, 10, "megabytes"), "proxy_port": (1, 65535, "a port"),
            "session_hours": (1, 168, "hours"), "session_days": (1, 90, "days"), "login_attempts": (3, 20, "attempts")}
 UI_LANGUAGES = {"en": "English"}  # every file in static/lang adds one: {"_name": "Español", "English text": "its translation"}
@@ -103,6 +106,15 @@ CHOICES = {"same_language": ("file", "most", "fewest"), "untagged_language": (""
 # Parts of the container that are never media, whatever MEDIA_DIRS or the settings page say.
 SYSTEM = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr")
 EXTENSIONS = tuple("." + x.lower().lstrip(".") for x in _csv(os.environ.get("EXTENSIONS", "mkv,mp4,m4v")))
+
+
+def _rules(text):
+    from . import approvals
+    try:
+        return approvals.clean(json.loads(text or "[]"))
+    except ValueError as e:
+        logging.getLogger("mendarr").warning("ISSUE_RULES was not used: %s", e)
+        return []
 
 
 def from_env(key):
@@ -151,6 +163,9 @@ def validate(key, val):
         if val not in CHOICES[key]:
             raise ValueError("Choose one from the list.")
         return val
+    if key == "issue_rules":
+        from . import approvals
+        return approvals.clean(val)
     if key == "folder_languages":
         if not isinstance(val, dict):
             raise ValueError("Must be a ranking for each folder.")
