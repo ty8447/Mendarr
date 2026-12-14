@@ -22,7 +22,7 @@ async function wantedView(page) {
   const all = h("input", { type: "checkbox", "aria-label": "Select all that are shown", onchange: () => { const on = all.checked; rows.querySelectorAll(".pick").forEach((b) => b.checked !== on && b.click()); } });
   const buttons = [];
   const update = () => {
-    buttons.forEach(([b, label, needsPick]) => { b.lastChild.textContent = needsPick ? label : `${label} ${picks.size ? "Selected" : "All"}`; b.disabled = !r.total || (needsPick && !picks.size); });
+    buttons.forEach(([b, label, needsPick]) => { b.lastChild.textContent = tr(needsPick ? label : `${label} ${picks.size ? "Selected" : "All"}`); b.disabled = !r.total || (needsPick && !picks.size); });
     const boxes = rows.querySelectorAll(".pick");
     all.checked = boxes.length > 0 && picks.size >= boxes.length;
     all.indeterminate = picks.size > 0 && !all.checked;
@@ -39,32 +39,32 @@ async function wantedView(page) {
   const done = async (said) => { picks.clear(); toast(said, "info"); await poll(); render(true); };
   const fix = async (ids) => {
     const extra = page === "hardlinked" ? " These files share their data with torrents that are still seeding, so each one gets its own copy and uses extra disk space." : "";
-    if (await confirmDialog(`Fix ${plural(ids.length, "File")}`, `The audio tracks will be put in the order of your language ranking, one file at a time. Each copy is checked before it replaces the original.${extra}${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) {
-      await done(`${plural((await bulk("fix", ids)).count, "file")} queued`);
+    if (await confirmDialog(L`Fix ${plural(ids.length, "File")}`, L`The audio tracks will be put in the order of your language ranking, one file at a time. Each copy is checked before it replaces the original.${extra}${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) {
+      await done(L`${plural((await bulk("fix", ids)).count, "file")} queued`);
     }
   };
   const draw = (f) => {
-    const box = h("input", { type: "checkbox", class: "pick", checked: picks.has(f.id), "aria-label": `Select ${f.name}`, onchange: () => { if (box.checked) picks.set(f.id, f); else picks.delete(f.id); tr.classList.toggle("picked", box.checked); update(); } });
+    const box = h("input", { type: "checkbox", class: "pick", checked: picks.has(f.id), "aria-label": L`Select ${f.name}`, onchange: () => { if (box.checked) picks.set(f.id, f); else picks.delete(f.id); tr.classList.toggle("picked", box.checked); update(); } });
     const place = f.episode != null ? `${f.season ?? 0}x${String(f.episode).padStart(2, "0")}` : "";
     const tr = h("tr", { class: picks.has(f.id) ? "picked" : "" }, h("td", { class: "markcell" }, box),
       h("td", { class: "markcell" }, bookmark(f.monitored && f.title_monitored, f.name, async () => { await api(`files/${f.id}`, "PATCH", { monitored: !f.monitored }); render(true); })),
-      h("td", {}, h("a", { class: "name", href: `#/title/${f.title_id}` }, f.title), " ", h("span", { class: "dim num" }, place || f.year || "")),
+      h("td", {}, h("a", { class: "name", href: `#/title/${f.title_id}` }, txt(f.title)), " ", h("span", { class: "dim num" }, place || f.year || "")),
       h("td", {}, page === "error" ? h("span", { class: "dim" }, f.detail) : lane(f.tracks, f.ranking)),
       h("td", { class: "num nowrap right" }, bytes(f.size)),
-      h("td", { class: "right" }, h("button", { class: "btn plain", title: "Details", "aria-label": `Details of ${f.name}`, onclick: () => fileDialog(f.id) }, icon("details"))));
+      h("td", { class: "right" }, h("button", { class: "btn plain", title: "Details", "aria-label": L`Details of ${f.name}`, onclick: () => fileDialog(f.id) }, icon("details"))));
     return tr;
   };
   const view = { live: true, title, tools: [
     page === "needs_fix" && button("wrench", "Fix", fix),
     page === "hardlinked" && button("wrench", "Fix Selected", fix, true),
-    page === "error" && button("search", "Check", async (ids) => done(`Checking ${plural((await bulk("check", ids)).count, "file")}`)),
+    page === "error" && button("search", "Check", async (ids) => done(L`Checking ${plural((await bulk("check", ids)).count, "file")}`)),
     page === "no_preferred" && button("tag", "Set Language", () => languageDialog([...picks.values()], "the selected files", () => picks.clear()), true),
-    button("bookmark", "Unmonitor Selected", async (ids) => done(`${plural((await bulk("unmonitor", ids)).count, "file")} no longer monitored`), true),
+    button("bookmark", "Unmonitor Selected", async (ids) => done(L`${plural((await bulk("unmonitor", ids)).count, "file")} no longer monitored`), true),
     tool("scan", "Refresh", () => render(true))], nodes: [
     r.total ? h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, h("th", { class: "markcell" }, all), h("th", { class: "markcell" }), ["Title", page === "error" ? "Problem" : "Audio, in playing order"].map((x) => h("th", {}, x)), h("th", { class: "right" }, "Size"), h("th", {}))), rows))
       : h("div", { class: "empty" }, h("h2", {}, nothing)),
     page === "no_preferred" && r.total > 0 && h("p", { class: "dim" }, "These files have no track in a language from your ranking. Add their language under Settings > Profiles, or set the language of tracks that don't say which one they are."),
-    r.total > 0 && endless(r, { path: "files", params, box: rows, draw, end: (x) => `Total records: ${x.total.toLocaleString()}` })] };
+    r.total > 0 && endless(r, { path: "files", params, box: rows, draw, end: (x) => L`Total records: ${x.total.toLocaleString(locale)}` })] };
   update();
   return view;
 }
@@ -77,11 +77,11 @@ function languageDialog(files, where, after) {
     if (n) groups.set(n, [...(groups.get(n) || []), f]);
   }
   if (!groups.size) throw new Error("None of these files has an audio track without a language.");
-  const parts = [...groups].map(([n, list]) => ({ list, picks: Array.from({ length: n }, (_, i) => h("select", { class: "medium", "aria-label": `Unknown track ${i + 1}` }, h("option", { value: "" }, "Leave alone"), languageOptions())) }));
+  const parts = [...groups].map(([n, list]) => ({ list, picks: Array.from({ length: n }, (_, i) => h("select", { class: "medium", "aria-label": L`Unknown track ${i + 1}` }, h("option", { value: "" }, "Leave alone"), languageOptions())) }));
   const about = (f, i) => { const t = unknownTracks(f)[i]; return [t.codec, channels(t.channels), t.title].filter(Boolean).join(", "); };
-  const d = modal("Set Language", [h("p", {}, `Choose the language to write into audio tracks in ${where} that don't say which one they are.`),
-    parts.map(({ list, picks }) => h("div", { class: "stack" }, h("b", {}, `${plural(list.length, "file")} with ${picks.length === 1 ? "one unknown track" : `${picks.length} unknown tracks`}`),
-      picks.map((p, i) => h("div", { class: "row" }, p, h("span", { class: "dim" }, `${picks.length > 1 ? `Track ${i + 1}: ` : ""}${about(list[0], i)}`))))),
+  const d = modal("Set Language", [h("p", {}, L`Choose the language to write into audio tracks in ${where} that don't say which one they are.`),
+    parts.map(({ list, picks }) => h("div", { class: "stack" }, h("b", {}, L`${plural(list.length, "file")} with ${picks.length === 1 ? "one unknown track" : L`${picks.length} unknown tracks`}`),
+      picks.map((p, i) => h("div", { class: "row" }, p, h("span", { class: "dim" }, `${picks.length > 1 ? L`Track ${i + 1}: ` : ""}${about(list[0], i)}`))))),
     h("p", { class: "dim" }, "Not sure? Play one file and compare its audio tracks first. The tracks are also put in the order of your ranking, and each copy is checked before it replaces the original. This happens even while dry run is on, and files that are still seeding get a separate copy.")],
   [h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), h("button", { class: "btn primary", onclick: act(async () => {
     const todo = parts.filter((x) => x.picks.some((p) => p.value));
@@ -90,7 +90,7 @@ function languageDialog(files, where, after) {
     for (const x of todo) n += (await bulk("language", x.list.map((f) => f.id), { languages: x.picks.map((p) => p.value) })).count;
     after?.();
     d.close();
-    toast(`${plural(n, "file")} queued`, "info");
+    toast(L`${plural(n, "file")} queued`, "info");
     await poll();
     render(true);
   }) }, "Write to Files")]);
