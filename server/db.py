@@ -21,7 +21,7 @@ CREATE INDEX IF NOT EXISTS media_status ON media(status);
 CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, events TEXT NOT NULL,
   config TEXT NOT NULL, added REAL);
 CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, folders TEXT NOT NULL,
-  separate INTEGER NOT NULL DEFAULT 0, place INTEGER NOT NULL DEFAULT 0);
+  separate INTEGER NOT NULL DEFAULT 0, place INTEGER NOT NULL DEFAULT 0, kind TEXT);
 CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL,
   api_key TEXT NOT NULL, path_map TEXT NOT NULL, added REAL);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, media_id INTEGER, path TEXT NOT NULL, label TEXT, title_id INTEGER,
@@ -104,6 +104,11 @@ def init(path):
             run("ALTER TABLE media ADD COLUMN unlabeled INTEGER NOT NULL DEFAULT 0")
             for m in rows("SELECT id, tracks FROM media WHERE tracks LIKE '%\"und\"%'"):
                 run("UPDATE media SET unlabeled=? WHERE id=?", unlabeled(json.loads(m["tracks"])), m["id"])
+    if "kind" not in {r["name"] for r in rows("PRAGMA table_info(categories)")}:  # new in 3.3
+        run("ALTER TABLE categories ADD COLUMN kind TEXT")
+    for place, kind in ((-2, "movie"), (-1, "show")):  # the tabs Movies and TV Shows; without folders they go by kind
+        if not value("SELECT 1 FROM categories WHERE kind=?", kind):
+            run("INSERT INTO categories(name, folders, place, kind) VALUES(?,'[]',?,?)", f":{kind}", place, kind)
     run("CREATE INDEX IF NOT EXISTS media_unlabeled ON media(unlabeled) WHERE unlabeled>0")
     if upgraded:  # old rows have no track details, so the next scan re-reads each file; "fixed" history is kept
         run("INSERT OR IGNORE INTO media(path, size, mtime, status, checked, fixed_at, added) "

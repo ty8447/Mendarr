@@ -289,7 +289,7 @@ def category_folders():
 @app.put("/api/categories/<int:cid>")
 def save_category(cid=None):
     if cid and not categories.get(cid):
-        abort(404, "That category no longer exists.")
+        abort(404, "That tab no longer exists.")
     try:
         return jsonify(id=categories.save(body(), cid))
     except ValueError as e:
@@ -298,14 +298,14 @@ def save_category(cid=None):
 
 @app.delete("/api/categories/<int:cid>")
 def delete_category(cid):
-    db.run("DELETE FROM categories WHERE id=?", cid)
+    db.run("DELETE FROM categories WHERE id=? AND kind IS NULL", cid)
     return jsonify(ok=True)
 
 
 @app.post("/api/categories/order")
 def order_categories():
     ids = body().get("ids")
-    if not isinstance(ids, list) or len(ids) > 50 or not all(type(i) is int for i in ids):
+    if not isinstance(ids, list) or len(ids) > 60 or not all(type(i) is int for i in ids):
         abort(400, "Expected ids.")
     categories.arrange(ids)
     return jsonify(ok=True)
@@ -330,6 +330,12 @@ def file_or_404(fid):
 def title(tid):
     t = title_or_404(tid)
     files = [file_json(m) for m in db.rows(f"SELECT m.*, {JOB} FROM media m WHERE title_id=? ORDER BY season, episode, path", tid)]
+    chapters, roots = {}, config.roots()
+    for f in files:
+        if chapter := media.describe(f["path"], roots)["chapter"]:
+            chapters.setdefault(f["season"], chapter)
+    if chapters:  # lessons have no episode number: 2 comes before 10
+        files.sort(key=lambda f: (f["season"] is None, f["season"] or 0, [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", f["path"])]))
     rules = config.Rules()
     inherited, folder = rules.inherited(t["path"])
     beside = db.one("SELECT * FROM (SELECT id, LAG(id) OVER w previous, LEAD(id) OVER w next FROM titles t WHERE EXISTS (SELECT 1 FROM media WHERE title_id=t.id) "
@@ -338,7 +344,7 @@ def title(tid):
                     "languages": json.loads(t["languages"] or "null"), "default_languages": inherited, "default_from": folder,
                     "ranking": rules.ranking(t["path"], t["languages"], t["original"]), "previous": beside.get("previous"), "next": beside.get("next"),
                     "links": services.links(t, engine.service_data),
-                    "files": files})
+                    "chapters": chapters, "files": files})
 
 
 @app.patch("/api/titles")
