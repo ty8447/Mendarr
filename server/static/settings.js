@@ -99,12 +99,13 @@ async function mediaManagementPage(s, form) {
       form.under("set_permissions",
         form.choice("chmod_files", "chmod Files", [["664", "664 - Owner and group write, others read"], ["644", "644 - Owner writes, others read"], ["666", "666 - Everyone writes"], ["660", "660 - Owner and group write"], ["640", "640 - Owner writes, group reads"], ["600", "600 - Owner only"]], "Only for files that Mendarr rewrites. Folders and other files are left alone."),
         form.text("chown_group", "chown Group", "Group name or number. Empty keeps the group the file had. It has to be a group the container belongs to.", { short: true }))),
-    fieldset("Root Folders", await rootFolders(s.media_dirs))] };
+    fieldset("Root Folders", await rootFolders(s.media_dirs)),
+    fieldset("Library Tabs", h("div", { class: "stack wide", style: { gap: "12px" } }, tabsEditor(), h("div", {}, addTabButton())))] };
 }
 
 async function rootFolders(setting) {
   const box = h("div", { class: "stack wide" });
-  const saveList = async (list, said) => { await api("settings", "PUT", { changes: { media_dirs: list } }); toast(said); await draw(); poll(); };
+  const saveList = async (list, said) => { await api("settings", "PUT", { changes: { media_dirs: list } }); toast(said); await draw(); await categoriesChanged(); poll(); };
   async function draw() {
     const folders = await api("rootfolders"), paths = folders.map((f) => f.path);
     box.replaceChildren(h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Path", "Free Space", "Files", ""].map((x) => h("th", {}, x)))),

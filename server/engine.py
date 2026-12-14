@@ -132,13 +132,49 @@ class Engine:
             for i in titles:
                 db.run("DELETE FROM titles WHERE id=?", i)
             categories.enforce()
-        for i in titles:
+            merged = self._join_chapters()
+        for i in (*titles, *merged):
             for poster in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(db._path))), "posters", f"{i}-*.jpg")):
                 os.remove(poster)
         if gone:
             log_buffer.forget([r["path"] for r in gone])
             logfiles.forget([r["path"] for r in gone])
             log.info("removed %d files outside the root folders from the library", len(gone))
+
+    @staticmethod
+    def _join_chapters():
+        """Before 3.3 each chapter folder of a course was a title of its own. Put those together, inside a transaction, and
+        keep what was chosen for them. -> ids of the titles that are gone"""
+        roots, courses = config.roots(), {}
+        for m in db.rows("SELECT m.id, m.path, t.id title, t.path at, t.name, t.monitored, t.languages, t.original, t.art, t.added, t.requested_by "
+                         "FROM media m JOIN titles t ON t.id=m.title_id"):
+            if media.CHAPTER.match(os.path.basename(m["at"])):
+                d = media.describe(m["path"], roots)
+                if d["chapter"] and d["title_path"] != m["at"]:
+                    courses.setdefault(d["title_path"], []).append((d["season"], m, d))
+        gone = []
+        for path, found in courses.items():
+            found.sort(key=lambda f: (f[0], f[1]["path"]))
+            old, d = {m["title"]: m for _, m, _ in found}, found[0][2]
+            choices = [m["languages"] for m in old.values()]
+            on = any(m["monitored"] for m in old.values())
+            first = lambda k: next((m[k] for m in old.values() if m[k]), None)
+            db.run("INSERT INTO titles(path, name, year, kind, added, monitored, languages, original, art, requested_by) VALUES(?,?,?,'show',?,?,?,?,?,?) "
+                   "ON CONFLICT(path) DO UPDATE SET kind='show'", path, d["name"], d["year"], min(m["added"] or time.time() for m in old.values()), int(on),
+                   max(choices, key=choices.count), first("original"), first("art"), first("requested_by"))
+            title = db.one("SELECT id, seasons_off FROM titles WHERE path=?", path)
+            for season, m, _ in found:
+                db.run("UPDATE media SET title_id=?, season=?, episode=NULL, monitored=monitored*? WHERE id=?", title["id"], season, int(bool(m["monitored"] or not on)), m["id"])
+            off = {s for s, _, _ in found} - {s for s, m, _ in found if m["monitored"] or not on}
+            db.run("UPDATE titles SET seasons_off=? WHERE id=?", json.dumps(sorted({*json.loads(title["seasons_off"] or "[]"), *off}, key=lambda s: (s is None, s))), title["id"])
+            for i in old:
+                if not db.value("SELECT 1 FROM media WHERE title_id=?", i):
+                    db.run("UPDATE jobs SET title_id=? WHERE title_id=?", title["id"], i)
+                    db.run("UPDATE issues SET title_id=? WHERE title_id=?", title["id"], i)
+                    db.run("DELETE FROM titles WHERE id=?", i)
+                    gone.append(i)
+            log.info("%s: %d chapters are now one title", d["name"], len({s for s, _, _ in found}))
+        return gone
 
     def record(self, path, st, info, error=None):
         """Store what we know about a file and return its id, or None if its folder isn't watched (any more)."""
@@ -148,7 +184,8 @@ class Engine:
             if not config.inside(path, config.roots()):  # checked in the transaction: the folders may have just changed
                 return None
             db.run("INSERT INTO titles(path, name, year, kind, added, monitored) VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
-                   "name=excluded.name, year=excluded.year, kind=excluded.kind", d["title_path"], d["name"], d["year"], d["kind"], now, int(config.get("monitor_new")))
+                   "name=excluded.name, year=excluded.year, kind=CASE WHEN EXISTS(SELECT 1 FROM media m WHERE m.title_id=titles.id AND m.path!=? "
+                   "AND m.season IS NOT NULL) THEN 'show' ELSE excluded.kind END", d["title_path"], d["name"], d["year"], d["kind"], now, int(config.get("monitor_new")), path)
             title = db.value("SELECT id FROM titles WHERE path=?", d["title_path"])
             if not db.value("SELECT 1 FROM media WHERE path=?", path):
                 # An upgrade of an episode keeps its choice; otherwise new files follow their season.
@@ -596,11 +633,13 @@ class Engine:
                     log.warning("could not load posters from Plex: %s", e)
                 self.plex_error = str(e)
                 return
-        found = {}
-        for r in db.rows(wanted) if rebuilt else missing:
-            art = self.art_index.get(r["path"])
-            if art and art != r["art"]:
-                found[r["id"]] = art
+        arts, found = {}, {}
+        for r in db.rows(wanted + " ORDER BY m.season, m.path") if rebuilt else missing:
+            if art := self.art_index.get(r["path"]):
+                arts.setdefault((r["id"], r["art"]), []).append(art)
+        for (tid, now), options in arts.items():  # files of one title can have different pictures: keep the one it has
+            if now not in options:
+                found[tid] = options[0]
         if found:
             with db.transaction():
                 for tid, art in found.items():

@@ -365,22 +365,31 @@ def _verify(old, full, audio, new, new_size, old_size):
 
 SEASON = re.compile(r"^(?:season|series|staffel|saison)[ ._-]*(\d+)\b|^s(\d{1,3})$|^(specials?)$", re.I)
 EPISODE = re.compile(r"\bs(\d{1,3})[ ._-]*e(\d{1,4})|\b(\d{1,2})x(\d{2,3})\b", re.I)
+CHAPTER = re.compile(r"^(\d{1,3})\s*[.)_-]\s+\S")  # "10. Rotoscoping", "03 - Lighting"
+YEAR = re.compile(r"[(\[. ]((?:19|20)\d{2})(?:[)\]. ]|$)")
 EXTRAS = {"extras", "featurettes", "behind the scenes", "deleted scenes", "interviews", "trailers", "scenes", "shorts", "other"}
 LIBRARY = re.compile(r"(?:(?:4k|uhd|hd|kids|anime)[ _-]*)?(?:movies?|films?|tv(?:[ _-]?shows?)?|shows?|series|anime|media|videos?|library)"
                      r"(?:[ _-]*(?:4k|uhd|hd|kids))?", re.I)
 
 
 def describe(path, roots):
-    """-> dict(title_path, name, year, kind, season, episode, label) worked out from folder and file names."""
+    """-> dict(title_path, name, year, kind, season, episode, chapter) worked out from folder and file names.
+    chapter is the folder name when the file is a lesson in a chapter of a course; season is then the chapter number."""
     roots = {os.path.normpath(r) for r in roots}
     folder, stem = os.path.dirname(path), os.path.splitext(os.path.basename(path))[0]
-    ep, season = EPISODE.search(stem), None
+    ep, season, chapter = EPISODE.search(stem), None, None
     if os.path.basename(folder).lower() in EXTRAS and folder not in roots:
         folder = os.path.dirname(folder)
     m = SEASON.match(os.path.basename(folder)) if folder not in roots else None
     if m and os.path.dirname(folder) not in roots and not LIBRARY.fullmatch(os.path.basename(os.path.dirname(folder))):
         season = int(m[1] or m[2] or 0)
         folder = os.path.dirname(folder)
+    # Course/10. Chapter/1 Lesson.mp4. Both have to be numbered and the folder can't have a year, so a set of films isn't one.
+    inner, outer = os.path.basename(folder), os.path.dirname(folder)
+    number = CHAPTER.match(inner) if not ep and not m and folder not in roots else None
+    if number and re.match(r"\d{1,3}[\s.)_-]", stem) and not YEAR.search(inner) and not YEAR.search(stem) \
+            and any(outer.startswith(r.rstrip("/") + "/") for r in roots) and not LIBRARY.fullmatch(os.path.basename(outer)):
+        season, chapter, folder = int(number[1]), inner, outer
     kind = "show" if ep or season is not None else "movie"
     episode = None
     if ep:
@@ -394,11 +403,11 @@ def describe(path, roots):
         raw, title_path = stem, path
     else:
         raw, title_path = os.path.basename(folder), folder
-    year = re.search(r"[(\[. ]((?:19|20)\d{2})(?:[)\]. ]|$)", raw)
+    year = YEAR.search(raw)
     name = re.sub(r"[\[{].*?[\]}]", "", raw)
     if year and year.start() > 0:
         name = raw[:year.start()]
     if " " not in name.strip():
         name = re.sub(r"[._]+", " ", name)
     return dict(title_path=title_path, name=name.strip(" -") or raw, year=int(year[1]) if year else None, kind=kind,
-                season=season, episode=episode)
+                season=season, episode=episode, chapter=chapter)
