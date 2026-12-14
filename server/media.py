@@ -186,16 +186,17 @@ def _execute(cmd, tmp, total, progress, cancelled, ok):
             raise RuntimeError(f"{cmd[0]} failed: {out.read().decode('utf-8', 'replace').strip()[-300:]}")
 
 
-def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=lambda: False):
+def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=lambda: False, keep_free=0):
     """Rewrite `path` with its audio tracks in `order` (list of track ids); the first becomes the only default.
-    `languages` optionally retags tracks ({id: code}). The original is replaced only after the copy is verified."""
+    `languages` optionally retags tracks ({id: code}). The original is replaced only after the copy is verified.
+    `keep_free`: bytes that must stay free on the disk while both copies exist."""
     languages = {int(k): norm(v) for k, v in (languages or {}).items()}
     tracks, st, tmp = info["tracks"], os.stat(path), tmp_path(path)
     by_id = {t["id"]: t for t in audio_of(tracks)}
     if sorted(order) != sorted(by_id) or not set(languages) <= set(by_id):
         raise RuntimeError("the audio tracks in this file changed; scan it again")
     audio = [{**by_id[i], "lang": languages.get(i, by_id[i]["lang"])} for i in order]
-    if shutil.disk_usage(os.path.dirname(path)).free < st.st_size * 1.1:
+    if shutil.disk_usage(os.path.dirname(path)).free < st.st_size * 1.1 + keep_free:
         raise RuntimeError("not enough free space to remux")
 
     full = [t for t in tracks if t["type"] == "video"] + audio + [t for t in tracks if t["type"] not in ("video", "audio")]
@@ -238,6 +239,14 @@ def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=
     finally:
         if os.path.lexists(tmp):
             os.remove(tmp)
+
+
+def set_permissions(path, mode, group=None):
+    """Give a file that was just written the access rights from the settings."""
+    with open(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as f:
+        if group is not None:
+            os.fchown(f.fileno(), -1, group)  # first, because it clears some of the rights
+        os.fchmod(f.fileno(), mode)
 
 
 def relabel(path, info, languages):

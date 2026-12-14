@@ -1,13 +1,11 @@
 """Accounts, sessions and login throttling."""
-import hashlib, hmac, ipaddress, os, secrets, threading, time
+import hashlib, hmac, secrets, threading, time
 
-from . import db
+from . import config, db
 
 COOKIE = "audiofix_session"  # from the old name, so nobody is signed out by the update
-SHORT, LONG = 12 * 3600, 30 * 86400   # idle lifetime without / with "keep me signed in"
 MIN_PASSWORD = 10
 OLDEST = 90 * 86400  # however active it is, a session ends after this
-TRUSTED = [ipaddress.ip_network(x.strip(), strict=False) for x in os.environ.get("TRUSTED_PROXIES", "").split(",") if x.strip()]
 
 _scrypt_slots = threading.BoundedSemaphore(2)  # each hash needs 32 MB; don't let login spam exhaust memory
 
@@ -76,10 +74,15 @@ def _digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def lifetime(remember):
+    """How long a session lasts without being used."""
+    return config.get("session_days") * 86400 if remember else config.get("session_hours") * 3600
+
+
 def start_session(user_id, remember, ip, agent):
     token, now = secrets.token_urlsafe(32), time.time()
     db.run("DELETE FROM sessions WHERE seen + ttl < ?", now)
-    db.run("INSERT INTO sessions VALUES(?,?,?,?,?,?,?)", _digest(token), user_id, now, now, LONG if remember else SHORT, ip, agent[:200])
+    db.run("INSERT INTO sessions VALUES(?,?,?,?,?,?,?)", _digest(token), user_id, now, now, lifetime(remember), ip, agent[:200])
     return token
 
 
@@ -109,7 +112,7 @@ def end_other_sessions(user_id, token):
     return db.run("DELETE FROM sessions WHERE user_id=? AND token_hash!=?", user_id, _digest(token or "")).rowcount
 
 
-# ---- throttling: 5 free attempts per address, then a wait that doubles up to 15 minutes ----
+# ---- throttling: a few free attempts per address, then a wait that doubles up to 15 minutes ----
 
 class Throttle:
     def __init__(self):
@@ -117,14 +120,14 @@ class Throttle:
 
     def attempt(self, ip):
         """Count an attempt before checking it, so parallel guesses can't slip through. Returns seconds to wait, 0 = go ahead."""
-        now = time.time()
+        now, free = time.time(), config.get("login_attempts")
         with self.lock:
             if len(self.fails) > 5000:
                 self.fails = {k: v for k, v in self.fails.items() if now - v[1] < 3600}
             n, last = self.fails.get(ip, (0, 0))
             if now - last > 3600:
                 n = 0
-            wait = last + min(15 * 2 ** (n - 5), 900) - now if n >= 5 else 0
+            wait = last + min(15 * 2 ** min(n - free, 10), 900) - now if n >= free else 0
             if wait > 0:
                 return int(wait) + 1
             self.fails[ip] = (n + 1, now)
@@ -138,20 +141,14 @@ class Throttle:
 throttle = Throttle()
 
 
-def _trusted(ip):
-    try:
-        return any(ipaddress.ip_address(ip) in net for net in TRUSTED)
-    except ValueError:
-        return False
-
-
-def client(environ):
-    """-> (client ip, is https). Forwarded headers count only when the direct peer is in TRUSTED_PROXIES."""
+def client(environ, trusted=None):
+    """-> (client ip, is https). Forwarded headers count only when the direct peer is one of the trusted proxies."""
+    trusted = config.get("trusted_proxies") if trusted is None else trusted
     ip, https = environ.get("REMOTE_ADDR", ""), environ.get("wsgi.url_scheme") == "https"
-    if _trusted(ip):
+    if trusted and config.within(ip, trusted):
         https = environ.get("HTTP_X_FORWARDED_PROTO", "").split(",")[-1].strip() == "https"
         for hop in reversed([x.strip() for x in environ.get("HTTP_X_FORWARDED_FOR", "").split(",") if x.strip()]):
             ip = hop
-            if not _trusted(hop):
+            if not config.within(hop, trusted):
                 break
     return ip, https

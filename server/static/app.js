@@ -1,6 +1,29 @@
 "use strict";
 // No framework and no build step. File names are untrusted: they only ever reach the page as text nodes, never as HTML.
 
+// ---- language of the interface ----
+// English is written in the code, and a file in static/lang gives its translation. Anything it lacks stays in English.
+
+let words = {}, locale;
+const tr = (text) => (typeof text === "string" && words[text]) || text;
+// L`${n} files in ${place}` looks up "{} files in {}". A translation can also use {1} and {2}, to change their order.
+function L(parts, ...values) {
+  let i = 0;
+  return tr(parts.join("{}")).replace(/\{(\d?)\}/g, (_, n) => String(tr(values[n ? n - 1 : i++])));
+}
+const txt = (data) => document.createTextNode(data ?? ""); // names of titles, files and people are never translated
+
+async function loadLanguage(choice) {
+  localStorage.language = choice;
+  const wanted = choice === "auto" ? navigator.language.slice(0, 2).toLowerCase() : choice;
+  locale = choice === "auto" ? undefined : choice;
+  words = {};
+  if (wanted !== "en" && (choice !== "auto" || (localStorage.languages || "").split(",").includes(wanted))) {
+    words = await fetch(`static/lang/${encodeURIComponent(wanted)}.json`).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+  }
+  document.documentElement.lang = words._name ? wanted : "en";
+}
+
 // ---- small helpers ----
 
 function h(tag, props, ...children) {
@@ -12,9 +35,9 @@ function h(tag, props, ...children) {
     else if (k === "value") el.value = v;
     else if (k === "style") Object.assign(el.style, v);
     else if (k in el && typeof v !== "string") el[k] = v;
-    else el.setAttribute(k, v);
+    else el.setAttribute(k, k === "title" || k === "aria-label" || k === "placeholder" ? tr(v) : v);
   }
-  el.append(...children.flat(Infinity).filter((c) => c != null && c !== false));
+  el.append(...children.flat(Infinity).filter((c) => c != null && c !== false).map(tr));
   return el;
 }
 
@@ -35,6 +58,8 @@ const ICONS = {
   bookmark: "M6 3h12v18l-6-5-6 5z", select: "M4 4h16v16H4zM8 12l3 3 5-6",
   tag: "M4 4h8l9 9-8 8-9-9zM8 8h.01", grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
   totop: "M5 4h14M12 20V9M7 13l5-5 5 5", tobottom: "M5 20h14M12 4v11M7 11l5 5 5-5",
+  translate: "M3 5h10M8 3v2M11 5c-1 4-4 7-8 8M5 8c1 2 4 4 7 5M12 21l4.5-10L21 21M13.500 18h6", sort: "M8 4v16M4 8l4-4 4 4M16 20V4M12 16l4 4 4-4", filter: "M3 5h18l-7 8v6l-4 2v-8z",
+  layers: "M12 3l9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5", caret: "M7 10l5 5 5-5", trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5", keyboard: "M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M8 14h8",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z", list: "M4 6h16M4 12h16M4 18h16",
 };
 function icon(name) {
@@ -55,19 +80,26 @@ function bytes(n) {
 }
 function duration(s) {
   s = Math.round(s);
-  if (s < 60) return `${s} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+  if (s < 60) return L`${s} s`;
+  if (s < 3600) return L`${Math.floor(s / 60)} min`;
+  return L`${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
 function ago(t) {
-  if (!t) return "never";
+  if (!t) return tr("never");
   if (!prefs.relative) return when(t);
   const s = Date.now() / 1000 - t;
-  if (s < 45) return "just now";
-  return s < 86400 ? `${duration(Math.max(s, 60))} ago` : new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  if (s < 45) return tr("just now");
+  return s < 86400 ? L`${duration(Math.max(s, 60))} ago` : dateText(new Date(t * 1000), prefs.shortDate);
 }
-const when = (t) => (t ? new Date(t * 1000).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: prefs.hour12 }) : "");
-const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+function dateText(d, pattern) {
+  const name = (options) => d.toLocaleDateString(locale, options), two = (n) => String(n).padStart(2, "0");
+  return pattern.replace(/dddd|MMMM|MMM|MM|DD|D|YYYY/g, (x) => ({ dddd: () => name({ weekday: "long" }), MMMM: () => name({ month: "long" }), MMM: () => name({ month: "short" }),
+    MM: () => two(d.getMonth() + 1), DD: () => two(d.getDate()), D: () => d.getDate(), YYYY: () => d.getFullYear() })[x]());
+}
+const timeText = (t, pattern) => { const d = new Date(t * 1000); return `${dateText(d, pattern)} ${d.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit", hour12: prefs.hour12 })}`; };
+const when = (t) => (t ? timeText(t, prefs.shortDate) : "");
+const full = (t) => (t ? timeText(t, prefs.longDate) : ""); // for the text that shows when you point at a date
+const plural = (n, word) => tr(`{} ${word}${n === 1 ? "" : "s"}`).replace("{}", () => n.toLocaleString(locale));
 
 // A round status mark: green check, red cross or blue i.
 const MARKS = { ok: "check", bad: "x", info: "info" };
@@ -103,7 +135,7 @@ async function api(path, method = "GET", data) {
     user = null;
     boot();
   }
-  if (!res.ok) throw Object.assign(new Error(out.error || `Request failed (${res.status}).`), { fields: out.fields, status: res.status });
+  if (!res.ok) throw Object.assign(new Error(out.error || L`Request failed (${res.status}).`), { fields: out.fields, status: res.status });
   return out;
 }
 
@@ -136,6 +168,29 @@ function modal(title, body, buttons) {
   return d;
 }
 
+// A toolbar button that opens a list. items: { label, on, down, count, pick } or null for a line between two groups.
+// down: true or false shows the direction of the chosen order.
+function menuTool(ic, label, items, { active, plain } = {}) {
+  const list = h("div", { class: "menu-list", popover: "auto", role: "menu" }, items.map((x) => (x ? h("button", { type: "button", role: "menuitemradio", "aria-checked": String(!!x.on), onclick: () => { list.hidePopover(); x.pick(); } },
+    h("span", { class: "grow" }, x.label), x.count != null && h("span", { class: "dim num" }, x.count.toLocaleString(locale)),
+    h("span", { class: "menu-mark" }, x.on && (x.down == null ? icon("check") : h("span", { class: "arrow" + (x.down ? " down" : "") }, icon("chevron"))))) : h("hr", {}))));
+  const button = h("button", { type: "button", class: (plain ? "btn plain" : "tool") + (active ? " on" : ""), title: plain ? label : null, "aria-label": plain ? label : null, "aria-haspopup": "menu" }, icon(ic), !plain && h("span", {}, label, icon("caret")));
+  button.popoverTargetElement = list;
+  list.addEventListener("toggle", (e) => {
+    if (e.newState !== "open") return;
+    const at = button.getBoundingClientRect();
+    list.style.top = `${at.bottom + 2}px`;
+    list.style.maxHeight = `${innerHeight - at.bottom - 12}px`;
+    list.style.left = `${Math.max(8, Math.min(at.left, innerWidth - list.offsetWidth - 12))}px`;
+    (list.querySelector("[aria-checked=true]") || list.querySelector("button")).focus();
+  });
+  list.addEventListener("keydown", (e) => {
+    const all = [...list.querySelectorAll("button")], to = all.indexOf(document.activeElement) + ({ ArrowDown: 1, ArrowUp: -1 }[e.key] || 0);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); all[(to + all.length) % all.length].focus(); }
+  });
+  return h("span", { class: "menu-tool" }, button, list);
+}
+
 // A toolbar button: icon above a short label.
 const tool = (ic, label, onclick, props) => h("button", { class: "tool", onclick: act(onclick), ...props }, icon(ic), h("span", {}, label));
 
@@ -151,7 +206,8 @@ function confirmDialog(title, text, action, danger) {
 
 // ---- state ----
 
-const prefs = { relative: true, hour12: true };
+const prefs = { relative: true, hour12: true, shortDate: "MMM D YYYY", longDate: "dddd, MMMM D YYYY", instance: "Mendarr" };
+let categories = [];
 let user = null, status = null, view = null, languages = {}, pollTimer = null, signature = "", renderId = 0, shownHash = "";
 const root = document.getElementById("app");
 const openSeasons = new Set();
@@ -168,8 +224,18 @@ const EXPLAIN = {
   no_preferred: "None of the audio tracks is tagged with a language in your ranking. If you know which track is right, pick it below and set its language.",
   manual: "You chose this track order, so automatic fixing leaves the file alone.", new: "This file will be read during the next scan.",
 };
-const langName = (code) => (code === "und" ? "Unknown" : code === "original" ? "Original Language" : languages[code] || code);
-const channels = (n) => ({ 1: "mono", 2: "2.0", 6: "5.1", 7: "6.1", 8: "7.1" }[n] || (n ? `${n} ch` : ""));
+let langNames = null; // in the language of the interface, as far as the browser knows them
+function langName(code) {
+  if (code === "und") return tr("Unknown");
+  if (code === "original") return tr("Original Language");
+  if (!words._name || !languages[code]) return languages[code] || code;
+  try {
+    langNames ||= new Intl.DisplayNames(document.documentElement.lang, { type: "language", fallback: "none" });
+    const name = langNames.of({ ger: "de", fre: "fr", dut: "nl", chi: "zh", cze: "cs", gre: "el", ice: "is", may: "ms", per: "fa", rum: "ro", slo: "sk" }[code] || code);
+    return name ? name[0].toUpperCase() + name.slice(1) : languages[code];
+  } catch { return languages[code]; }
+}
+const channels = (n) => ({ 1: "mono", 2: "2.0", 6: "5.1", 7: "6.1", 8: "7.1" }[n] || (n ? L`${n} ch` : ""));
 
 function statusTag(f) {
   if (f.job === "running") return h("span", { class: "st todo" }, "Fixing now");
@@ -197,7 +263,7 @@ function gate(setup, minPassword) {
   const again = setup && h("input", { type: "password", autocomplete: "new-password", required: true });
   const remember = h("input", { type: "checkbox" });
   const button = h("button", { class: "btn primary" }, setup ? "Create account" : "Sign in");
-  const fail = (m) => { error.textContent = m; error.hidden = false; };
+  const fail = (m) => { error.textContent = tr(m); error.hidden = false; };
   root.replaceChildren(h("div", { class: "gate" }, h("form", {
     onsubmit: async (e) => {
       e.preventDefault();
@@ -213,10 +279,10 @@ function gate(setup, minPassword) {
       }
     },
   },
-  h("div", { class: "brand" }, h("img", { src: "static/icon.svg", alt: "" }), "Mendarr"),
+  h("div", { class: "brand" }, h("img", { src: "static/icon.svg", alt: "" }), txt("Mendarr")),
   setup && h("p", {}, "Create the account that protects this page. There is only one, so do it now rather than leaving it open."),
   h("label", {}, "Username", name),
-  h("label", {}, "Password", pass, setup && h("span", { class: "dim" }, `At least ${minPassword} characters`)),
+  h("label", {}, "Password", pass, setup && h("span", { class: "dim" }, L`At least ${minPassword} characters`)),
   setup && h("label", {}, "Password again", again),
   !setup && h("label", { class: "check" }, remember, "Keep me signed in"),
   error, button)));
@@ -231,27 +297,37 @@ const NAV = [
   ["issues", "Issues", "issues", [["issues", "Open"], ["issues?filter=attention", "Needs You"], ["issues?filter=done", "Done"]]],
   ["queue", "Activity", "activity", [["queue", "Queue"], ["history", "History"]]],
   ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/issues", "Issues"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
-  ["system/status", "System", "system", [["system/status", "Status"], ["system/tasks", "Tasks"], ["system/backup", "Backup"], ["system/updates", "Updates"], ["system/events", "Events"]]],
+  ["system/status", "System", "system", [["system/status", "Status"], ["system/tasks", "Tasks"], ["system/backup", "Backup"], ["system/updates", "Updates"], ["system/events", "Events"], ["system/logs", "Log Files"]]],
 ];
 const SECTION = { library: 0, title: 0, wanted: 1, issues: 2, queue: 3, history: 3, settings: 4, system: 5 };
-let side, nowPanel, main, toolbar, queueBadge, healthBadge, issueBadge;
+let side, nowPanel, main, toolbar, queueBadge, healthBadges, issueBadge;
+
+const navLink = (to, name, extra) => h("a", { href: "#/" + to, class: "sub" }, name, extra);
+function drawNav() { // the categories may have changed
+  const own = categories.map((c) => navLink(`library?category=${c.id}`, txt(c.name)));
+  side.querySelector(".subs").replaceChildren(...NAV[0][3].map(([to, name]) => navLink(to, name)), ...own);
+}
+const userMenu = () => menuTool("user", `${user}`, [
+  { label: "Username and Password", pick: () => accountDialog() },
+  { label: "Keyboard Shortcuts", pick: () => shortcutsDialog() }, null,
+  { label: "Sign Out", pick: async () => { try { await api("logout", "POST", {}); } catch (e) { return toast(e.message, true); } user = null; boot(); } }], { plain: true });
 
 function frame() {
   nowPanel = h("div", { class: "now" });
   queueBadge = h("span", { class: "badge num", hidden: true });
   issueBadge = h("span", { class: "badge num", hidden: true });
-  healthBadge = h("span", { class: "badge alert num", hidden: true });
+  healthBadges = [0, 1].map(() => h("span", { class: "badge alert num", hidden: true })); // on System, and on Status once that is unfolded
   side = h("aside", { class: "side", onclick: (e) => e.target.closest("a") && side.classList.remove("open") },
-    h("a", { class: "brand", href: "#/library" }, h("img", { src: "static/icon.svg", alt: "" }), "Mendarr"),
-    h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic, subs]) => h("div", { class: "group" }, h("a", { href: "#/" + to }, icon(ic), label, ic === "activity" && queueBadge, ic === "issues" && issueBadge, ic === "system" && healthBadge),
-      h("div", { class: "subs" }, subs.map(([sub, name]) => h("a", { href: "#/" + sub, class: "sub" }, name)))))),
+    h("a", { class: "brand", href: "#/library" }, h("img", { src: "static/logo.svg", alt: "Mendarr" })),
+    h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic, subs]) => h("div", { class: "group" }, h("a", { href: "#/" + to }, icon(ic), label, ic === "activity" && queueBadge, ic === "issues" && issueBadge, ic === "system" && healthBadges[0]),
+      h("div", { class: "subs" }, subs.map(([sub, name]) => navLink(sub, name, sub === "system/status" && healthBadges[1])))))),
     nowPanel);
   main = h("main", {});
   toolbar = h("div", { class: "toolbar", role: "toolbar", "aria-label": "Page actions" });
   root.replaceChildren(side, h("header", { class: "head" },
     h("button", { class: "btn plain menu", "aria-label": "Menu", onclick: (e) => { e.stopPropagation(); side.classList.toggle("open"); } }, icon("menu")),
     searchBox(), h("span", { class: "grow" }),
-    h("button", { class: "btn plain", title: `Signed in as ${user}`, "aria-label": "Sign out", onclick: act(async () => { await api("logout", "POST", {}); user = null; boot(); }) }, icon("out"))), toolbar, main);
+    h("button", { class: "btn plain", title: "Language", "aria-label": "Language", onclick: act(uiLanguageDialog) }, icon("translate")), userMenu()), toolbar, main);
   main.addEventListener("click", () => side.classList.remove("open"));
 }
 
@@ -260,7 +336,7 @@ function searchBox() {
   const results = h("div", { class: "results", hidden: true });
   const close = () => { results.hidden = true; at = -1; };
   const input = h("input", {
-    type: "search", placeholder: "Search titles and files", "aria-label": "Search titles and files",
+    type: "search", placeholder: "Search", "aria-label": "Search titles and files",
     oninput: () => {
       clearTimeout(timer);
       const q = input.value.trim(), mine = ++seq;
@@ -270,9 +346,9 @@ function searchBox() {
         if (!r || mine !== seq) return;
         at = -1;
         results.replaceChildren(...(r.items.length ? r.items.map((t) => h("a", { href: `#/title/${t.id}`, onclick: () => { close(); input.value = ""; } }, poster(t),
-          h("span", { class: "grow" }, t.name, " ", h("span", { class: "dim" }, t.year || "")), h("span", { class: "dim" }, t.kind === "show" ? plural(t.files, "episode") : "Movie")))
-          : [h("p", { class: "dim" }, `Nothing matches "${q}".`)]));
-        if (r.total > 8) results.append(h("a", { href: `#/library?q=${encodeURIComponent(q)}`, onclick: close }, `Show all ${r.total.toLocaleString()} matches`));
+          h("span", { class: "grow" }, txt(t.name), " ", h("span", { class: "dim" }, t.year || "")), h("span", { class: "dim" }, t.kind === "show" ? plural(t.files, "episode") : "Movie")))
+          : [h("p", { class: "dim" }, L`Nothing matches "${q}".`)]));
+        if (r.total > 8) results.append(h("a", { href: `#/library?q=${encodeURIComponent(q)}`, onclick: close }, L`Show all ${r.total.toLocaleString(locale)} matches`));
         results.hidden = false;
       }, 180);
     },
@@ -305,7 +381,7 @@ async function poll() {
       view?.onStatus?.(status);
       const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0, status.issues]);
       // Redraw lists when something changed, but never under an open dialog.
-      if (signature && s !== signature && (typeof view?.live === "function" ? view.live() : view?.live) && !document.querySelector("dialog") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
+      if (signature && s !== signature && (typeof view?.live === "function" ? view.live() : view?.live) && !document.querySelector("dialog, .menu-list:popover-open") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
       if (!document.querySelector("dialog")) signature = s;
     } catch { /* the next poll tries again */ }
   }
@@ -320,30 +396,33 @@ function showNow() {
   issueBadge.hidden = !status.issues.open;
   issueBadge.textContent = status.issues.open;
   issueBadge.classList.toggle("alert", status.issues.attention > 0);
-  healthBadge.hidden = !status.health;
-  healthBadge.textContent = status.health;
+  for (const b of healthBadges) { b.hidden = !status.health; b.textContent = status.health; }
   nowPanel.replaceChildren(...(c ? [
-    h("span", { class: "dim" }, c.phase), h("a", { class: "what", href: "#/queue", title: c.path }, c.label), bar(fraction(c)),
-    h("span", { class: "dim num" }, `${Math.round(fraction(c) * 100)}%`, c.eta != null && c.phase === "Remuxing" ? `, ${duration(c.eta)} left` : "")]
-    : scan.running ? [h("span", { class: "what" }, "Scanning library"), bar(scan.total ? scan.done / scan.total : 0), h("span", { class: "dim num" }, scan.total ? `${scan.done.toLocaleString()} of ${scan.total.toLocaleString()} files` : "Finding files")]
-      : [h("span", { class: "what" }, paused ? "Queue paused" : "Idle"), h("span", { class: "dim" }, `Last scan ${ago(scan.last)}`)]));
+    h("span", { class: "dim" }, c.phase), h("a", { class: "what", href: "#/queue", title: c.path }, txt(c.label)), bar(fraction(c)),
+    h("span", { class: "dim num" }, `${Math.round(fraction(c) * 100)}%`, c.eta != null && c.phase === "Remuxing" ? L`, ${duration(c.eta)} left` : "")]
+    : scan.running ? [h("span", { class: "what" }, "Scanning library"), bar(scan.total ? scan.done / scan.total : 0), h("span", { class: "dim num" }, scan.total ? L`${scan.done.toLocaleString(locale)} of ${scan.total.toLocaleString(locale)} files` : "Finding files")]
+      : [h("span", { class: "what" }, paused ? "Queue paused" : "Idle"), h("span", { class: "dim" }, L`Last scan ${ago(scan.last)}`)]));
 }
 
 // ---- library ----
 
 // The bookmark that Sonarr and Radarr use: filled means it is fixed automatically.
-const bookmark = (on, what, toggle) => h("button", { type: "button", class: "mark" + (on ? " on" : ""), "aria-pressed": String(!!on), title: on ? `${what} is monitored. Click to stop.` : `${what} isn't monitored. Click to monitor it.`,
-  "aria-label": `Monitor ${what}`, onclick: act(toggle) }, icon("bookmark"));
+const bookmark = (on, what, toggle) => h("button", { type: "button", class: "mark" + (on ? " on" : ""), "aria-pressed": String(!!on), title: on ? L`${what} is monitored. Click to stop.` : L`${what} isn't monitored. Click to monitor it.`,
+  "aria-label": L`Monitor ${what}`, onclick: act(toggle) }, icon("bookmark"));
 let picked = null; // ids chosen in select mode, or null
 
-const SORTS = [["name", "Name"], ["year", "Year"], ["added", "Date Added", 1], ["size", "Size on Disk", 1], ["files", "Files", 1], ["attention", "Needs Attention", 1]]; // 1: high to low unless reversed
-const posterOptions = () => ({ size: "medium", title: true, status: true, ...JSON.parse(localStorage.posters || "{}") });
+// [key, label, 1 = high to low unless reversed, what to show for a title]
+const SORTS = [["monitored", "Monitored/Status", 1, (t) => (t.monitored ? "Monitored" : "Not monitored")], ["name", "Title"], ["year", "Year", 0, (t) => t.year], ["kind", "Type", 0, (t) => (t.kind === "show" ? "TV show" : "Movie")],
+  ["added", "Added", 1, (t) => ago(t.added)], ["changed", "File Date", 1, (t) => ago(t.changed)], ["fixed", "Last Fixed", 1, (t) => (t.fixed ? ago(t.fixed) : "")], ["path", "Path", 0, (t) => txt(t.path)], ["size", "Size on Disk", 1, (t) => bytes(t.size)],
+  ["files", "Files", 1, (t) => plural(t.files, "file")], ["runtime", "Runtime", 1, (t) => (t.runtime ? duration(t.runtime) : "")], ["bitrate", "Average Bitrate", 1, (t) => (t.runtime ? L`${(t.size * 8 / t.runtime / 1e6).toFixed(1)} Mbit/s` : "")],
+  ["original", "Original Language", 0, (t) => (t.original ? langName(t.original) : "")], ["requested", "Requested By", 0, (t) => txt(t.requested_by)], ["unlabeled", "Unlabeled Tracks", 1, (t) => t.unlabeled || ""], ["attention", "Needs Attention", 1]];
+const posterOptions = () => ({ size: "medium", title: true, status: true, sorted: true, ...JSON.parse(localStorage.posters || "{}") });
 function optionsDialog() {
   const o = posterOptions();
   const set = (k, v) => { o[k] = v; localStorage.posters = JSON.stringify(o); render(true); };
-  const check = (k, label) => h("div", { class: "field" }, h("span", { class: "flabel" }, label), h("label", { class: "check" }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => set(k, e.target.checked) }), h("span", { class: "help" }, `${label} under the poster`)));
+  const check = (k, label) => h("div", { class: "field" }, h("span", { class: "flabel" }, label), h("label", { class: "check" }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => set(k, e.target.checked) }), h("span", { class: "help" }, "Under the poster")));
   const d = modal("Poster Options", [h("div", { class: "field" }, h("label", { for: "o-size" }, "Poster Size"), h("select", { id: "o-size", class: "medium", onchange: (e) => set("size", e.target.value) }, [["small", "Small"], ["medium", "Medium"], ["large", "Large"]].map(([v, l]) => h("option", { value: v, selected: o.size === v }, l)))),
-    check("title", "Show Title"), check("status", "Show Status")], [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
+    check("title", "Show Title"), check("status", "Show Status"), check("sorted", "Show Sorted Value")], [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
 }
 
 // Go to a letter: load the list up to its first title, then scroll there.
@@ -361,7 +440,7 @@ const FILTERS = [["", "All"], ["needs_fix", "Needs fixing"], ["hardlinked", "Wai
 
 const noPoster = new Set(); // addresses that had no image, so redraws during a scan don't ask again
 function poster(t) {
-  const art = h("div", { class: "art" }, h("span", {}, t.name));
+  const art = h("div", { class: "art" }, h("span", {}, txt(t.name)));
   const src = `api/titles/${t.id}/poster?v=${encodeURIComponent(t.art || "")}`; // changes when Plex finds or replaces the poster
   if (!noPoster.has(src)) {
     const img = h("img", { alt: "", loading: "lazy", onerror: () => { noPoster.add(src); img.remove(); } });
@@ -375,9 +454,9 @@ function split(t) {
 }
 function titleSummary(t) {
   if (t.errors) return plural(t.errors, "error");
-  if (t.todo) return t.kind === "movie" && t.files === 1 ? "Needs fixing" : `${t.todo} of ${t.files} need fixing`;
-  if (t.untagged) return t.files === 1 ? "Language not found" : `${t.untagged} with no match`;
-  return t.kind === "show" ? plural(t.files, "episode") : "In order";
+  if (t.todo) return t.kind === "movie" && t.files === 1 ? tr("Needs fixing") : L`${t.todo} of ${t.files} need fixing`;
+  if (t.untagged) return t.files === 1 ? tr("Language not found") : L`${t.untagged} with no match`;
+  return t.kind === "show" ? plural(t.files, "episode") : tr("In order");
 }
 const url = (path, params) => {
   const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v && v !== 1));
@@ -423,22 +502,24 @@ async function libraryView(_, p) {
   const r = await firstPage("titles", p);
   const go = (change) => { location.hash = url("library", { ...p, ...change }); };
   const c = status.counts, asTable = localStorage.view === "table";
-  const heading = p.q ? `Results for "${p.q}"` : p.kind === "movie" ? "Movies" : p.kind === "show" ? "TV Shows" : "Library";
+  const category = p.category && categories.find((x) => String(x.id) === p.category);
+  const heading = p.q ? L`Results for "${p.q}"` : category ? category.name : p.kind === "movie" ? "Movies" : p.kind === "show" ? "TV Shows" : "Library";
   const shown = FILTERS.filter(([k]) => !k || k === p.filter || k === "needs_fix" || k === "fixed" || r.filters[k].titles);
-  const o = posterOptions(), sort = SORTS.find(([k]) => k === p.sort) || SORTS[0], down = p.dir === "desc";
+  const o = posterOptions(), sort = SORTS.find(([k]) => k === p.sort) || SORTS[1], down = p.dir === "desc";
   const sortBy = (k, natural) => go({ sort: k === "name" ? "" : k, dir: (k === sort[0] ? !down : natural) ? "desc" : "" });
   const arrow = () => h("span", { class: "arrow" + (down ? " down" : "") }, icon("chevron"));
   const head = (label, k) => { const natural = SORTS.find(([x]) => x === k)?.[2]; return h("th", { "aria-sort": k === sort[0] ? (down ? "descending" : "ascending") : null }, k ? h("button", { class: "sorter", onclick: () => sortBy(k, natural) }, label, k === sort[0] && arrow()) : label); };
+  const extra = sort[3] && !["year", "size", "files", "added", "kind"].includes(sort[0]); // a column of its own for what it is sorted by
   const rows = asTable ? h("tbody", { "data-rows": "" }) : h("div", { class: `posters size-${o.size}`, "data-rows": "" });
   const body = !r.items.length ? emptyLibrary(p, go) : asTable ? h("div", { class: "scroll" }, h("table", {},
-    h("thead", {}, h("tr", {}, head("Title", "name"), head("Year", "year"), head("Type"), head("Files", "files"), head("Size", "size"), head("Added", "added"), head("Status", "attention"))),
+    h("thead", {}, h("tr", {}, head("Title", "name"), head("Year", "year"), head("Type", "kind"), head("Files", "files"), head("Size", "size"), head("Added", "added"), extra && head(sort[1], sort[0]), head("Status", "attention"))),
     rows)) : rows;
   const draw = asTable ? (t) => h("tr", { class: "link", onclick: () => { location.hash = `#/title/${t.id}`; } },
-      h("td", {}, h("a", { class: "name", href: `#/title/${t.id}` }, t.name)), h("td", { class: "num" }, t.year || ""), h("td", {}, t.kind === "show" ? "TV show" : "Movie"),
-      h("td", { class: "num" }, t.files), h("td", { class: "num nowrap" }, bytes(t.size)), h("td", { class: "nowrap", title: when(t.added) }, ago(t.added)), h("td", {}, h("span", { class: "st " + (t.errors ? "bad" : t.todo ? "todo" : t.untagged ? "tag" : "good") }, titleSummary(t))))
+      h("td", {}, h("a", { class: "name", href: `#/title/${t.id}` }, txt(t.name))), h("td", { class: "num" }, t.year || ""), h("td", {}, t.kind === "show" ? "TV show" : "Movie"),
+      h("td", { class: "num" }, t.files), h("td", { class: "num nowrap" }, bytes(t.size)), h("td", { class: "nowrap", title: full(t.added) }, ago(t.added)), extra && h("td", {}, sort[3](t)), h("td", {}, h("span", { class: "st " + (t.errors ? "bad" : t.todo ? "todo" : t.untagged ? "tag" : "good") }, titleSummary(t))))
     : (t) => h("a", { class: "poster" + (t.monitored ? "" : " off"), href: `#/title/${t.id}` }, poster(t), split(t),
-      (o.title || o.status) && h("div", { class: "meta" }, o.title && h("div", { class: "name", title: t.name }, t.name), o.status && h("div", { class: "sub" }, [t.year, titleSummary(t)].filter(Boolean).join(", "))));
-  const count = h("b", { class: "num" }), recount = () => { count.textContent = `${plural(picked.size, "title")} selected`; };
+      (o.title || o.status) && h("div", { class: "meta" }, o.title && h("div", { class: "name", title: t.name }, txt(t.name)), o.status && h("div", { class: "sub" }, [t.year, titleSummary(t)].filter(Boolean).join(", ")), o.sorted && sort[3] && sort[0] !== "year" && h("div", { class: "sub" }, sort[3](t))));
+  const count = h("b", { class: "num" }), recount = () => { count.textContent = L`${plural(picked.size, "title")} selected`; };
   const item = (t) => {
     const el = draw(t);
     if (picked) {
@@ -450,51 +531,111 @@ async function libraryView(_, p) {
   const setPicked = (on) => act(async () => {
     if (!picked.size) throw new Error("Select some titles first.");
     const x = await api("titles", "PATCH", { ids: [...picked], monitored: on });
-    toast(`${plural(picked.size, "title")} ${on ? "monitored" : "no longer monitored"}.${x.queued ? ` ${plural(x.queued, "file")} queued.` : ""}`);
+    toast(`${plural(picked.size, "title")} ${on ? "monitored" : "no longer monitored"}.${x.queued ? L` ${plural(x.queued, "file")} queued.` : ""}`);
     picked = null;
     render(true);
   });
   if (picked) recount();
-  const size = (k) => r.filters[k || "all"], files = size(p.filter in r.filters ? p.filter : "").files;
+  const size = (k) => r.filters[k || "all"] || { titles: r.total, files: 0 }, files = size(p.filter in r.filters ? p.filter : "").files;
   return {
     live: !picked, title: heading, tools: [
-      p.filter === "error" && c.error > 0 && tool("wrench", "Check All Errors", async () => { const r = await api("errors/check", "POST", {}); toast(`Checking ${plural(r.checking, "file")}`, "info"); poll(); }),
+      p.filter === "error" && c.error > 0 && tool("wrench", "Check All Errors", async () => { const r = await api("errors/check", "POST", {}); toast(L`Checking ${plural(r.checking, "file")}`, "info"); poll(); }),
       tool("scan", "Scan Library", async () => { await api("tasks/scan", "POST", {}); toast("Scan started", "info"); poll(); }),
-      c.needs_fix > 0 && status.dry_run && tool("wrench", `Fix All (${c.needs_fix})`, () => turnOffDryRun()), h("span", { class: "grow" }),
+      c.needs_fix > 0 && status.dry_run && tool("wrench", L`Fix All (${c.needs_fix})`, () => turnOffDryRun()), h("span", { class: "grow" }),
       r.items.length > 0 && tool("select", picked ? "Stop Selecting" : "Select Titles", () => { picked = picked ? null : new Set(); render(true); }),
-      tool(asTable ? "grid" : "list", asTable ? "Posters" : "Table", () => { localStorage.view = asTable ? "posters" : "table"; render(true); }),
+      tool("layers", "Categories", () => categoriesDialog()),
       !asTable && tool("eye", "Options", () => optionsDialog()),
-      h("select", { class: "short", "aria-label": "Sort by", onchange: (e) => { const [k, , natural] = SORTS.find(([x]) => x === e.target.value); sortBy(k, natural); } }, SORTS.map(([v, l]) => h("option", { value: v, selected: sort[0] === v }, l))),
-      h("button", { class: "btn plain", title: down ? "High to low. Click to reverse." : "Low to high. Click to reverse.", "aria-label": "Reverse the order", onclick: () => go({ dir: down ? "" : "desc" }) }, arrow())],
+      h("i", { class: "tool-line" }),
+      menuTool(asTable ? "list" : "grid", "View", [["posters", "Posters"], ["table", "Table"]].map(([k, label]) => ({ label, on: (k === "table") === asTable, pick: () => { localStorage.view = k; render(true); } }))),
+      menuTool("sort", "Sort", SORTS.map(([k, label, natural]) => ({ label, on: k === sort[0], down, pick: () => sortBy(k, natural) }))),
+      menuTool("filter", "Filter", shown.map(([k, label]) => ({ label, on: (p.filter || "") === k, count: size(k).titles, pick: () => go({ filter: k }) })), { active: !!p.filter })],
     nodes: [
       status.dry_run && c.total > 0 && h("div", { class: "notice" }, h("span", { class: "grow" },
-        c.needs_fix ? `Dry run is on. ${plural(c.needs_fix, "file")} would be fixed; nothing is changed until you turn it off or fix a file yourself.` : "Dry run is on, so new files won't be fixed automatically."),
+        c.needs_fix ? L`Dry run is on. ${plural(c.needs_fix, "file")} would be fixed; nothing is changed until you turn it off or fix a file yourself.` : "Dry run is on, so new files won't be fixed automatically."),
       h("button", { class: "btn", onclick: act(() => turnOffDryRun()) }, "Turn off dry run")),
-      p.q && h("h1", {}, heading),
+      p.q && h("h1", {}, txt(heading)),
       picked && h("div", { class: "pickbar" }, count, h("span", { class: "grow" }), h("button", { class: "btn", onclick: setPicked(true) }, "Monitor"), h("button", { class: "btn", onclick: setPicked(false) }, "Stop Monitoring"),
         h("button", { class: "btn plain", onclick: () => { picked = null; render(true); } }, "Cancel")),
-      h("div", { class: "filters" }, shown.map(([k, l]) => h("button", { "aria-pressed": String((p.filter || "") === k), title: `${plural(size(k).titles, "title")}, ${plural(size(k).files, "file")}`, onclick: () => go({ filter: k }) }, l, h("span", { class: "num" }, ` ${size(k).titles.toLocaleString()}`)))),
+      p.filter && h("div", { class: "filters" }, h("button", { "aria-pressed": "true", title: "Show all", onclick: () => go({ filter: "" }) }, FILTERS.find(([k]) => k === p.filter)?.[1] || p.filter, h("span", { class: "num" }, ` ${size(p.filter).titles.toLocaleString(locale)}`), icon("x"))),
       body, r.items.length > 0 && endless(r, { path: "titles", params: p, box: rows, draw: item, end: (x) => `${plural(x.total, "title")}, ${plural(files, "file")}` }),
       r.items.length > 0 && h("div", { class: "legend" }, h("div", {}, [["s-good", "In order"], ["s-todo", "Needs fixing, or waiting for a torrent"], ["s-tag", "Language not found"], ["s-bad", "Error"]].map(([cl, l]) => h("span", {}, h("i", { class: cl }), l))),
-        h("dl", { class: "num" }, [["Titles", size("").titles], ["Files", size("").files], ["Needs Fixing", size("needs_fix").files], ["Errors", size("error").files], ["Fixed", size("fixed").files], ["Not Monitored", size("unmonitored").files], ["Total File Size", bytes(r.size)]].map(([l, v]) => [h("dt", {}, l), h("dd", {}, v.toLocaleString())]))),
+        h("dl", { class: "num" }, [["Titles", size("").titles], ["Files", size("").files], ["Needs Fixing", size("needs_fix").files], ["Errors", size("error").files], ["Fixed", size("fixed").files], ["Not Monitored", size("unmonitored").files], ["Total File Size", bytes(r.size)]].map(([l, v]) => [h("dt", {}, l), h("dd", {}, v.toLocaleString(locale))]))),
       sort[0] === "name" && r.total > 30 && h("nav", { class: "jump", "aria-label": "Jump to a letter" }, (down ? [..."ZYXWVUTSRQPONMLKJIHGFEDCBA#"] : [..."#ABCDEFGHIJKLMNOPQRSTUVWXYZ"]).map((l) => h("button", { disabled: !(l in r.letters), onclick: () => jumpTo(r.letters[l], rows) }, l)))],
   };
 }
 function emptyLibrary(p, go) {
-  if (p.q || p.filter || p.kind) {
+  if (p.q || p.filter || p.kind || p.category) {
     return h("div", { class: "empty" }, h("h2", {}, p.filter === "needs_fix" ? "Nothing needs fixing" : "Nothing here"),
-      h("button", { class: "btn", onclick: () => go({ q: "", filter: "", kind: "" }) }, "Show the whole library"));
+      h("button", { class: "btn", onclick: () => go({ q: "", filter: "", kind: "", category: "" }) }, "Show the whole library"));
   }
   return status.scan.running ? h("div", { class: "empty" }, h("h2", {}, "Reading your library"), h("p", {}, "Titles appear here as they are found."))
     : h("div", { class: "empty" }, h("h2", {}, "No media found"), h("p", {}, "Check that a root folder points at your library inside the container, then scan again."), h("a", { class: "btn primary", href: "#/settings/mediamanagement" }, "Open settings"));
 }
+// ---- library categories ----
+
+async function categoriesChanged() {
+  categories = await api("categories");
+  drawNav();
+  await render(true);
+}
+
+function categoriesDialog() {
+  const list = h("div", {});
+  const draw = () => list.replaceChildren(categories.length ? rankList(categories, { key: (c) => c.id, name: (c) => c.name, row: (c) => h("div", { class: "row tight" }, h("div", { class: "grow" }, h("b", {}, txt(c.name)), h("div", { class: "path" }, txt(c.folders.join(", ")))),
+    h("button", { type: "button", class: "btn", onclick: () => { d.close(); categoryDialog(c); } }, "Edit")),
+  change: async (next) => { categories = next; try { await api("categories/order", "POST", { ids: next.map((c) => c.id) }); drawNav(); } catch (e) { toast(e.message, true); } } }) : h("p", { class: "dim" }, "No categories yet."));
+  const d = modal("Library Categories", [h("p", {}, "A category is an extra tab under Library that shows only the titles in the folders you choose."), list], [
+    h("button", { class: "btn", onclick: () => d.close() }, "Close"), h("button", { class: "btn primary", onclick: () => { d.close(); categoryDialog(); } }, icon("plus"), "Add Category")]);
+  draw();
+}
+
+async function categoryDialog(item) {
+  let folders;
+  try { folders = await api("categories/folders"); } catch (e) { return toast(e.message, true); }
+  const chosenFolders = new Set(item?.folders || []);
+  for (const path of chosenFolders) if (!folders.some((f) => f.path === path)) folders.push({ path, titles: 0 });
+  let typed = !!item;
+  const name = h("input", { value: item?.name || "", maxlength: "40", oninput: () => { typed = true; } });
+  const separate = h("input", { type: "checkbox", checked: item ? item.separate : true });
+  const list = h("div", { class: "folders" }), find = h("input", { type: "search", placeholder: "Search folders", "aria-label": "Search folders", spellcheck: "false", oninput: () => draw() });
+  const draw = () => {
+    const q = find.value.trim().toLowerCase(), shown = folders.filter((f) => !q || f.path.toLowerCase().includes(q)).slice(0, 300);
+    list.replaceChildren(...shown.map((f) => {
+      const covered = [...chosenFolders].some((c) => c !== f.path && f.path.startsWith(`${c}/`));
+      const box = h("input", { type: "checkbox", checked: covered || chosenFolders.has(f.path), disabled: covered, onchange: () => {
+        chosenFolders[box.checked ? "add" : "delete"](f.path);
+        for (const c of [...chosenFolders]) if (box.checked && c.startsWith(`${f.path}/`)) chosenFolders.delete(c);
+        if (!typed) { const first = [...chosenFolders][0]?.split("/").pop() || ""; name.value = (first[0] || "").toUpperCase() + first.slice(1, 40); }
+        draw();
+        list.querySelectorAll("input")[shown.indexOf(f)]?.focus({ preventScroll: true });
+      } });
+      return h("label", { class: "folder-row" }, box, icon("folder"), h("span", { class: "grow path" }, txt(f.path)), h("span", { class: "dim num nowrap" }, plural(f.titles, "title")));
+    }));
+    if (!shown.length) list.replaceChildren(h("p", { class: "dim" }, "Nothing here"));
+  };
+  draw();
+  const path = item ? `categories/${item.id}` : "categories";
+  const d = modal(item ? "Edit Category" : "Add Category", [plainField("Name", name),
+    h("div", { class: "field" }, h("span", { class: "flabel" }, "Folders"), h("div", { class: "stack full" }, folders.length > 8 && find, list, h("span", { class: "help" }, "Folders in your root folders that hold titles. New titles in them are included automatically."))),
+    plainField("Keep Separate", separate, "Leave these titles out of Movies and TV Shows. They stay in Library, which shows everything.")], [
+    item && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Delete Category", L`Delete the category ${item.name}? Its titles and files stay.`, "Delete", true)) { await api(path, "DELETE"); d.close(); if (location.hash.includes(`category=${item.id}`)) location.hash = "#/library"; await categoriesChanged(); } }) }, "Delete"),
+    h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
+    h("button", { class: "btn primary", onclick: act(async () => {
+      const r = await api(path, item ? "PUT" : "POST", { name: name.value, folders: [...chosenFolders], separate: separate.checked });
+      toast("Saved");
+      d.close();
+      await categoriesChanged();
+      if (!item) location.hash = `#/library?category=${r.id}`;
+    }) }, "Save")]);
+}
+
 async function turnOffDryRun() {
   const n = status.counts.needs_fix;
-  const text = n ? `${plural(n, "file")} will be queued and rewritten one at a time. Nothing is re-encoded, and each copy is checked before it replaces the original, but a large library can take hours. You can pause at any time.`
+  const text = n ? L`${plural(n, "file")} will be queued and rewritten one at a time. Nothing is re-encoded, and each copy is checked before it replaces the original, but a large library can take hours. You can pause at any time.`
     : "New files that need it will be fixed as they arrive.";
-  if (!await confirmDialog("Turn off dry run?", text, n ? `Fix ${plural(n, "file")}` : "Turn off dry run")) return false;
+  if (!await confirmDialog("Turn off dry run?", text, n ? L`Fix ${plural(n, "file")}` : "Turn off dry run")) return false;
   const r = await api("settings", "PUT", { changes: { dry_run: false } });
-  toast(r.queued ? `${plural(r.queued, "file")} queued` : "Dry run is off");
+  toast(r.queued ? L`${plural(r.queued, "file")} queued` : "Dry run is off");
   await poll();
   return true;
 }
@@ -503,7 +644,7 @@ async function turnOffDryRun() {
 
 async function titleView(id) {
   const t = await api(`titles/${id}`);
-  const inherited = t.default_from ? `the ranking for ${t.default_from}` : "the default ranking";
+  const inherited = t.default_from ? L`the ranking for ${t.default_from}` : tr("the default ranking");
   const seasons = new Map();
   for (const f of t.files) {
     const key = t.kind === "show" ? f.season : "files";
@@ -513,11 +654,11 @@ async function titleView(id) {
   const unknown = t.files.filter((f) => f.status !== "error" && f.tracks.filter((x) => x.type === "audio" && x.lang === "und").length > 0).length;
   const open = [...seasons.keys()].every((s) => openSeasons.has(`${id}/${s}`)), total = (files) => bytes(files.reduce((a, f) => a + (f.size || 0), 0));
   const chip = (ic, text, title) => h("span", { class: "info-chip", title }, icon(ic), text);
-  const patch = async (change, said) => { const r = await api(`titles/${id}`, "PATCH", change); toast(r.queued ? `${said}. ${plural(r.queued, "file")} queued.` : said); render(true); };
+  const patch = async (change, said) => { const r = await api(`titles/${id}`, "PATCH", change); toast(r.queued ? L`${said}. ${plural(r.queued, "file")} queued.` : said); render(true); };
   const table = (files) => h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["", "File", "Audio, in playing order", "Status", "Size"].map((x, i) => h("th", { class: i === 4 ? "right" : "" }, x)))),
     h("tbody", {}, files.map((f) => h("tr", { class: "link", onclick: () => fileDialog(f.id) },
-      h("td", { class: "markcell" }, bookmark(f.monitored, f.episode != null ? `Episode ${f.episode}` : f.name, async () => { await api(`files/${f.id}`, "PATCH", { monitored: !f.monitored }); await poll(); render(true); })),
-      h("td", {}, h("button", { class: "btn plain name", style: { whiteSpace: "normal", textAlign: "left", padding: "0", minHeight: "0" }, onclick: (e) => { e.stopPropagation(); fileDialog(f.id); } }, f.episode != null ? h("b", { class: "num" }, `${f.episode}.`) : null, f.name)),
+      h("td", { class: "markcell" }, bookmark(f.monitored, f.episode != null ? L`Episode ${f.episode}` : f.name, async () => { await api(`files/${f.id}`, "PATCH", { monitored: !f.monitored }); await poll(); render(true); })),
+      h("td", {}, h("button", { class: "btn plain name", style: { whiteSpace: "normal", textAlign: "left", padding: "0", minHeight: "0" }, onclick: (e) => { e.stopPropagation(); fileDialog(f.id); } }, f.episode != null ? h("b", { class: "num" }, `${f.episode}.`) : null, txt(f.name))),
       h("td", {}, lane(f.tracks, t.ranking)), h("td", {}, statusTag(f)), h("td", { class: "right num nowrap" }, bytes(f.size)))))));
   return {
     live: true, title: t.name, tools: [
@@ -525,16 +666,16 @@ async function titleView(id) {
       t.kind === "show" && tool("bookmark", "Monitoring", () => monitoringDialog(t, patch)),
       unknown > 0 && tool("tag", "Set Language", () => languageDialog(t.files, t.name)),
       tool("history", "History", () => historyDialog(t)),
-      todo > 0 && tool("wrench", `Fix ${plural(todo, "File")}`, async () => {
-        if (await confirmDialog(`Fix ${plural(todo, "File")}`, `The audio tracks will be put in the order of your language ranking. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(`${plural(r.queued, "file")} queued`, "info"); await poll(); render(true); }
+      todo > 0 && tool("wrench", L`Fix ${plural(todo, "File")}`, async () => {
+        if (await confirmDialog(L`Fix ${plural(todo, "File")}`, L`The audio tracks will be put in the order of your language ranking. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(L`${plural(r.queued, "file")} queued`, "info"); await poll(); render(true); }
       }), h("span", { class: "grow" }),
       t.kind === "show" && seasons.size > 1 && tool("list", open ? "Collapse All" : "Expand All", () => { for (const s of seasons.keys()) openSeasons[open ? "delete" : "add"](`${id}/${s}`); render(true); }),
       ...[["previous", "left", "Previous"], ["next", "right", "Next"]].map(([k, ic, l]) => tool(ic, l, () => { location.hash = `#/title/${t[k]}`; }, { "data-go": k, disabled: !t[k] }))],
     nodes: [
       h("div", { class: "hero" }, poster(t), h("div", { class: "info" },
-        h("div", {}, h("h1", {}, bookmark(t.monitored, t.name, () => patch({ monitored: !t.monitored }, t.monitored ? "No longer monitored" : "Monitored")), t.name, " ", h("span", { class: "dim" }, t.year || ""))),
+        h("div", {}, h("h1", {}, bookmark(t.monitored, t.name, () => patch({ monitored: !t.monitored }, t.monitored ? "No longer monitored" : "Monitored")), txt(t.name), " ", h("span", { class: "dim" }, t.year || ""))),
         !t.monitored && h("p", { class: "dim" }, "This title isn't monitored, so its files are never fixed automatically."),
-        h("div", { class: "info-chips" }, chip("folder", t.path, "Folder"), chip("disk", total(t.files), "Size on disk"), chip("bookmark", t.monitored ? "Monitored" : "Not monitored", "Monitoring"), t.original && chip("globe", langName(t.original), "Original language"), t.requested_by && chip("user", `Requested by ${t.requested_by}`, "Seerr"),
+        h("div", { class: "info-chips" }, chip("folder", t.path, "Folder"), chip("disk", total(t.files), "Size on disk"), chip("bookmark", t.monitored ? "Monitored" : "Not monitored", "Monitoring"), t.original && chip("globe", langName(t.original), "Original language"), t.requested_by && chip("user", L`Requested by ${t.requested_by}`, "Seerr"),
           t.links.map(([name, to]) => h("a", { class: "info-chip", href: to, target: "_blank", rel: "noreferrer" }, icon("link"), name))),
         h("div", { class: "row" }, h("span", {}, h("span", { class: "dim" }, "Audio ranking: "), (t.languages || t.default_languages).map(langName).join(", "), h("span", { class: "dim" }, t.languages ? " (only for this title)" : ` (${inherited})`)),
           h("button", { class: "btn", onclick: () => rankingDialog(t, inherited, patch) }, "Change")))),
@@ -543,11 +684,11 @@ async function titleView(id) {
         const key = `${id}/${s}`, good = files.filter((f) => ["ok", "single_audio", "manual"].includes(f.status)).length;
         if (seasons.size === 1) openSeasons.add(key);
         return h("details", { class: "season", open: openSeasons.has(key), ontoggle: (e) => openSeasons[e.target.open ? "add" : "delete"](key) },
-          h("summary", {}, icon("chevron"), bookmark(files.some((f) => f.monitored), s === 0 ? "Specials" : s == null ? "These files" : `Season ${s}`, () => { const on = !files.some((f) => f.monitored); return patch({ season: s, season_monitored: on }, on ? "Season monitored" : "Season no longer monitored"); }), h("h2", {}, s === 0 ? "Specials" : s == null ? "Other files" : `Season ${s}`), h("span", { class: "count num " + (good === files.length ? "good" : "todo"), title: `${good} of ${files.length} in order` }, `${good} / ${files.length}`), h("span", { class: "dim num" }, total(files)), h("span", { class: "grow" }),
+          h("summary", {}, icon("chevron"), bookmark(files.some((f) => f.monitored), s === 0 ? "Specials" : s == null ? "These files" : L`Season ${s}`, () => { const on = !files.some((f) => f.monitored); return patch({ season: s, season_monitored: on }, on ? "Season monitored" : "Season no longer monitored"); }), h("h2", {}, s === 0 ? "Specials" : s == null ? "Other files" : L`Season ${s}`), h("span", { class: "count num " + (good === files.length ? "good" : "todo"), title: L`${good} of ${files.length} in order` }, `${good} / ${files.length}`), h("span", { class: "dim num" }, total(files)), h("span", { class: "grow" }),
             files.some((f) => f.status === "needs_fix" && !f.job) && h("button", { class: "btn plain", title: "Fix this season", "aria-label": "Fix this season", onclick: act(async (e) => {
               e.preventDefault();
               const ids = files.filter((f) => f.status === "needs_fix" && !f.job).map((f) => f.id);
-              if (await confirmDialog(`Fix ${plural(ids.length, "File")}`, `The audio tracks in this season will be put in the order of your language ranking.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { toast(`${plural((await bulk("fix", ids)).count, "file")} queued`, "info"); await poll(); render(true); }
+              if (await confirmDialog(L`Fix ${plural(ids.length, "File")}`, L`The audio tracks in this season will be put in the order of your language ranking.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { toast(L`${plural((await bulk("fix", ids)).count, "file")} queued`, "info"); await poll(); render(true); }
             }) }, icon("wrench"))), table(files));
       })],
   };
@@ -566,7 +707,7 @@ function rankList(items, { key = (x) => x, name = key, row = name, change, remov
   function draw() {
     list.replaceChildren(...items.map((item, i) => {
       const k = String(key(item));
-      const grip = h("button", { type: "button", class: "grip", title: "Drag to reorder", "aria-label": `${name(item)}, place ${i + 1} of ${items.length}. Use the arrow keys to move it.`, onkeydown: (e) => {
+      const grip = h("button", { type: "button", class: "grip", title: "Drag to reorder", "aria-label": L`${name(item)}, place ${i + 1} of ${items.length}. Use the arrow keys to move it.`, onkeydown: (e) => {
         const to = i + ({ ArrowUp: -1, ArrowDown: 1 }[e.key] || 0);
         if (to === i || to < 0 || to >= items.length) return;
         e.preventDefault();
@@ -575,7 +716,7 @@ function rankList(items, { key = (x) => x, name = key, row = name, change, remov
         commit(next, k);
       } }, icon("grip"));
       const li = h("li", { "data-key": k }, grip, h("span", { class: "place num" }, i + 1), h("div", { class: "grow" }, row(item)),
-        remove && items.length > 1 && h("button", { type: "button", class: "btn plain", title: "Remove", "aria-label": `Remove ${name(item)}`, onclick: () => commit(items.filter((x) => x !== item)) }, icon("x")));
+        remove && items.length > 1 && h("button", { type: "button", class: "btn plain", title: "Remove", "aria-label": L`Remove ${name(item)}`, onclick: () => commit(items.filter((x) => x !== item)) }, icon("x")));
       grip.addEventListener("pointerdown", (e) => {
         if (e.button) return;
         grip.setPointerCapture(e.pointerId);
@@ -613,32 +754,33 @@ function languageRank(ranked, change) {
   const draw = () => {
     const add = h("select", { class: "medium", "aria-label": "Add a language", onchange: () => { if (add.value) { ranked = [...ranked, add.value]; change(ranked); draw(); } } }, h("option", { value: "" }, "Add a language"),
       !ranked.includes("original") && h("option", { value: "original" }, "Original Language"),
-      Object.entries(languages).filter(([c]) => !ranked.includes(c)).sort((a, b) => a[1].localeCompare(b[1])).map(([c, n]) => h("option", { value: c }, n)));
+      languagesByName().filter(([c]) => !ranked.includes(c)).map(([c, n]) => h("option", { value: c }, n)));
     box.replaceChildren(rankList(ranked, { name: langName, row: langName, remove: true, change: (next) => { const removed = next.length < ranked.length; ranked = next; change(next); if (removed) draw(); } }), add);
   };
   draw();
   return box;
 }
 
-const languageOptions = (selected) => Object.entries(languages).sort((a, b) => a[1].localeCompare(b[1])).map(([c, n]) => h("option", { value: c, selected: c === selected }, n));
+const languagesByName = () => Object.keys(languages).map((c) => [c, langName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
+const languageOptions = (selected) => languagesByName().map(([c, n]) => h("option", { value: c, selected: c === selected }, n));
 
 async function historyDialog(t) {
   const r = await api(`history?title=${t.id}&size=200`);
-  const d = modal(`History - ${t.name}`, r.items.length ? h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, ["", "File", "Result", "When"].map((x) => h("th", {}, x)))),
-    h("tbody", {}, r.items.map((j) => h("tr", {}, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, j.path.split("/").pop()), h("td", {}, jobResult(j)), h("td", { class: "nowrap", title: when(j.finished) }, ago(j.finished))))))) : h("p", {}, "Nothing has been changed here yet."),
+  const d = modal(L`History - ${t.name}`, r.items.length ? h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, ["", "File", "Result", "When"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, r.items.map((j) => h("tr", {}, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, j.path.split("/").pop()), h("td", {}, jobResult(j)), h("td", { class: "nowrap", title: full(j.finished) }, ago(j.finished))))))) : h("p", {}, "Nothing has been changed here yet."),
   [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
 }
 
 function monitoringDialog(t, patch) {
   const choices = [["all", "All Episodes", "Fix every episode, now and later"], ["future", "Future Episodes", "Leave the episodes you have now, and fix new ones"], ["none", "None", "Leave these episodes, and new ones in the seasons you have now"]];
-  const d = modal(`Monitoring - ${t.name}`, h("div", { class: "choices" }, choices.map(([id, label, text]) => h("button", { class: "choice", onclick: act(async () => { await patch({ episodes: id }, "Monitoring changed"); d.close(); }) }, h("b", {}, label), h("span", { class: "dim" }, text)))),
+  const d = modal(L`Monitoring - ${t.name}`, h("div", { class: "choices" }, choices.map(([id, label, text]) => h("button", { class: "choice", onclick: act(async () => { await patch({ episodes: id }, "Monitoring changed"); d.close(); }) }, h("b", {}, label), h("span", { class: "dim" }, text)))),
     [h("button", { class: "btn", onclick: () => d.close() }, "Cancel")]);
 }
 
 function rankingDialog(t, inherited, patch) {
   let ranked = t.languages || t.default_languages;
-  const d = modal(`Audio Ranking - ${t.name}`, [h("p", { class: "dim" }, "Only for this title. Languages that a file has are put in this order, the top one first."), languageRank(ranked, (l) => { ranked = l; })], [
-    t.languages && h("button", { class: "btn left", onclick: act(async () => { d.close(); await patch({ languages: null }, `Using ${inherited}`); }) }, `Use ${inherited}`),
+  const d = modal(L`Audio Ranking - ${t.name}`, [h("p", { class: "dim" }, "Only for this title. Languages that a file has are put in this order, the top one first."), languageRank(ranked, (l) => { ranked = l; })], [
+    t.languages && h("button", { class: "btn left", onclick: act(async () => { d.close(); await patch({ languages: null }, L`Using ${inherited}`); }) }, L`Use ${inherited}`),
     h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
     h("button", { class: "btn primary", onclick: act(async () => { await patch({ languages: ranked }, "Ranking saved"); d.close(); }) }, "Save")]);
 }
@@ -654,7 +796,7 @@ function trouble(f, close) {
     }
     const start = h("button", { class: "btn", onclick: act(async () => { await api(`files/${f.id}/check`, "POST", {}); f.check = { running: true }; draw(); }) }, icon("search"), c ? "Check Again" : "Check File");
     const replace = c?.replaceable && f.has_arr && h("button", { class: "btn danger", onclick: act(async () => {
-      if (!await confirmDialog("Download a New Copy", `Sonarr or Radarr will delete ${f.name}, block the release it came from and search for another one. The old file only survives if they have a recycling bin set up.`, "Delete and Search", true)) return;
+      if (!await confirmDialog("Download a New Copy", L`Sonarr or Radarr will delete ${f.name}, block the release it came from and search for another one. The old file only survives if they have a recycling bin set up.`, "Delete and Search", true)) return;
       const r = await api(`files/${f.id}/redownload`, "POST", {});
       close();
       toast(r.message, "info");
@@ -687,12 +829,12 @@ async function fileDialog(id) {
     const untouched = !Object.keys(retag).length;
     const proposal = f.proposed && same(wanted, proposed) && untouched;
     const tidy = same(wanted, audio.map((t) => t.id)) && audio[0]?.default && !audio.slice(1).some((t) => t.default) && untouched;
-    apply.textContent = proposal ? "Fix this file" : "Apply to file";
+    apply.textContent = tr(proposal ? "Fix this file" : "Apply to file");
     apply.disabled = tidy || !!f.job;
   };
-  const row = (t) => h("div", { class: "track" }, h("button", { type: "button", class: "btn plain", title: "Listen", "aria-label": `Listen to track ${audio.indexOf(t) + 1}`, onclick: () => listenDialog({ title: f.name, ids: [f.id], tracks: [{ ...t, nth: audio.indexOf(t) }] }) }, icon("play")),
+  const row = (t) => h("div", { class: "track" }, h("button", { type: "button", class: "btn plain", title: "Listen", "aria-label": L`Listen to track ${audio.indexOf(t) + 1}`, onclick: () => listenDialog({ title: f.name, ids: [f.id], tracks: [{ ...t, nth: audio.indexOf(t) }] }) }, icon("play")),
     h("span", {}, h("b", {}, langName(t.lang)), " ", [t.codec, channels(t.channels)].filter(Boolean).join(" "),
-      h("div", { class: "t2" }, [t.title, t.default && "default", t.commentary && "commentary"].filter(Boolean).join(", "))),
+      h("div", { class: "t2" }, [t.title, t.default && tr("default"), t.commentary && tr("commentary")].filter(Boolean).join(", "))),
     h("select", { "aria-label": "Language", onchange: act(async (e) => {
       if (e.target.value === t.lang) delete retag[t.id]; else retag[t.id] = e.target.value;
       if (!moved && audio.length > 1) { wanted = (await api(`files/${id}/plan`, "POST", { languages: retag })).order; showTracks(); } // follow the ranking until a track is dragged
@@ -705,13 +847,13 @@ async function fileDialog(id) {
   showTracks();
   const then = (fn, said) => act(async () => { await fn(); if (said) toast(said); d.close(); await poll(); render(true); });
   const d = dialog([
-    h("div", {}, h("h2", {}, f.name), h("p", { class: "path" }, f.path)),
+    h("div", {}, h("h2", {}, txt(f.name)), h("p", { class: "path" }, txt(f.path))),
     h("div", {}, statusTag(f), h("p", { class: f.status === "error" ? "error-text" : "dim" }, f.status === "error" ? f.detail : EXPLAIN[f.status])),
     f.status === "error" && trouble(f, () => d.close()),
     audio.length > 0 && h("div", { class: "tracks" }, h("h2", {}, "Audio"), audio.length > 1 && h("p", { class: "dim" }, f.proposed ? "This is the order from your ranking. Drag to change it. The top track plays by default." : "Drag to change the order. The top track plays by default."),
       audio.some((t) => t.lang === "und") && h("p", {}, "A track doesn't say which language it is. If you know, choose it here and apply; the language is written into the file."), list),
-    others.length > 0 && h("p", { class: "dim" }, others.map((t) => (t.type === "video" ? `Video ${t.codec}` : `${langName(t.lang)} subtitles`)).join(", ")),
-    h("p", { class: "dim num" }, [bytes(f.size), f.duration ? duration(f.duration) : "", `read ${ago(f.checked)}`, f.hardlinked ? "hardlinked" : ""].filter(Boolean).join(", ")),
+    others.length > 0 && h("p", { class: "dim" }, others.map((t) => (t.type === "video" ? L`Video ${t.codec}` : L`${langName(t.lang)} subtitles`)).join(", ")),
+    h("p", { class: "dim num" }, [bytes(f.size), f.duration ? duration(f.duration) : "", L`read ${ago(f.checked)}`, f.hardlinked ? tr("hardlinked") : ""].filter(Boolean).join(", ")),
     h("div", { class: "row" }, audio.length > 0 && apply,
       h("button", { class: "btn", onclick: then(() => api(`files/${id}/scan`, "POST", {}), "File read again") }, icon("scan"), "Scan again"),
       f.manual ? h("button", { class: "btn", onclick: then(() => api(`files/${id}`, "PATCH", { manual: false }), "Back to automatic") }, "Back to automatic") : null,
@@ -739,15 +881,15 @@ async function historyView(_, p) {
       r.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["", "File", "Result", "Added by", "Took", "When"].map((x) => h("th", {}, x)))),
         rows))
         : h("div", { class: "empty" }, h("h2", {}, p.filter ? "Nothing here" : "Nothing fixed yet"), h("p", {}, "Every file that gets rewritten is listed here with its audio order before and after.")),
-      r.items.length > 0 && endless(r, { path: "history", params: p, box: rows, end: (x) => plural(x.total, "result"), draw: (j) => h("tr", { class: "link", onclick: () => (j.media_id ? fileDialog(j.media_id) : null) }, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, h("a", { href: `#/title/${j.title_id}`, onclick: (e) => e.stopPropagation() }, j.label), h("div", { class: "path" }, j.path.split("/").pop())),
-          h("td", {}, jobResult(j)), h("td", { class: "nowrap" }, SOURCE[j.source]), h("td", { class: "num nowrap" }, j.started ? duration(j.finished - j.started) : ""), h("td", { class: "nowrap", title: when(j.finished) }, ago(j.finished))) })],
+      r.items.length > 0 && endless(r, { path: "history", params: p, box: rows, end: (x) => plural(x.total, "result"), draw: (j) => h("tr", { class: "link", onclick: () => (j.media_id ? fileDialog(j.media_id) : null) }, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, h("a", { href: `#/title/${j.title_id}`, onclick: (e) => e.stopPropagation() }, txt(j.label)), h("div", { class: "path" }, j.path.split("/").pop())),
+          h("td", {}, jobResult(j)), h("td", { class: "nowrap" }, SOURCE[j.source]), h("td", { class: "num nowrap" }, j.started ? duration(j.finished - j.started) : ""), h("td", { class: "nowrap", title: full(j.finished) }, ago(j.finished))) })],
   };
 }
 
 function browser(agent) {
   const b = [["Edg/", "Edge"], ["Firefox/", "Firefox"], ["OPR/", "Opera"], ["Chrome/", "Chrome"], ["Safari/", "Safari"]].find(([k]) => agent.includes(k));
   const os = [["iPhone", "iPhone"], ["iPad", "iPad"], ["Android", "Android"], ["Windows", "Windows"], ["Mac OS", "Mac"], ["Linux", "Linux"]].find(([k]) => agent.includes(k));
-  return b ? `${b[1]}${os ? " on " + os[1] : ""}` : agent.slice(0, 60) || "Unknown device";
+  return b ? (os ? L`${b[1]} on ${os[1]}` : b[1]) : agent.slice(0, 60) || "Unknown device";
 }
 
 // ---- routing ----
@@ -764,7 +906,7 @@ async function render(quiet) {
   if (here !== "library") picked = null;
   resume = places.get(location.hash)?.pages || 1;
   shownHash = location.hash;
-  const kind = new URLSearchParams(query).get("kind"), issueFilter = ["attention", "done"].find((f) => new URLSearchParams(query).get("filter") === f), target = "#/" + (here === "library" && kind ? `library?kind=${kind}` : here === "issues" && issueFilter ? `issues?filter=${issueFilter}` : here === "system" ? `system/${arg || "status"}` : here === "wanted" ? `wanted/${arg || "needs_fix"}` : arg && here === "settings" ? `settings/${arg}` : here);
+  const kind = new URLSearchParams(query).get("kind"), category = new URLSearchParams(query).get("category"), issueFilter = ["attention", "done"].find((f) => new URLSearchParams(query).get("filter") === f), target = "#/" + (here === "library" && category ? `library?category=${category}` : here === "library" && kind ? `library?kind=${kind}` : here === "issues" && issueFilter ? `issues?filter=${issueFilter}` : here === "system" ? `system/${arg || "status"}` : here === "wanted" ? `wanted/${arg || "needs_fix"}` : arg && here === "settings" ? `settings/${arg}` : here);
   side.querySelectorAll(".group").forEach((g, i) => {
     g.classList.toggle("open", i === SECTION[here]);
     g.querySelectorAll("a").forEach((a) => (a.getAttribute("href") === target ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
@@ -777,7 +919,7 @@ async function render(quiet) {
     toolbar.hidden = !tools.length;
     toolbar.replaceChildren(...tools);
     main.replaceChildren(...v.nodes.flat().filter(Boolean));
-    document.title = `${v.title || here[0].toUpperCase() + here.slice(1)} - Mendarr`;
+    document.title = `${tr(v.title || here[0].toUpperCase() + here.slice(1))} - ${prefs.instance}`;
     if (!quiet) scrollTo(0, back?.y || 0);
   } catch (e) {
     if (mine !== renderId || !user || quiet) return;
@@ -805,12 +947,14 @@ addEventListener("hashchange", async () => {
 addEventListener("beforeunload", (e) => view?.dirty?.() && e.preventDefault());
 
 const SHORTCUTS = [["?", "Show this list"], ["S or /", "Search"], ["L", "Library"], ["W", "Wanted"], ["I", "Issues"], ["Q", "Queue"], ["Left and Right", "Previous and next title"], ["Esc", "Close a window"]];
+function shortcutsDialog() {
+  const d = modal("Keyboard Shortcuts", h("table", { class: "dense" }, h("tbody", {}, SHORTCUTS.map(([k, text]) => h("tr", {}, h("td", {}, h("kbd", {}, k)), h("td", {}, text))))), [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
+}
 addEventListener("keydown", (e) => {
-  if (!user || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input:not([type=checkbox]), select, textarea, .rank") || document.querySelector("dialog")) return;
+  if (!user || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input:not([type=checkbox]), select, textarea, .rank") || document.querySelector("dialog, .menu-list:popover-open")) return;
   const key = e.key.toLowerCase(), go = { l: "#/library", w: "#/wanted/needs_fix", i: "#/issues", q: "#/queue" }[key];
-  if (key === "?") {
-    const d = modal("Keyboard Shortcuts", h("table", { class: "dense" }, h("tbody", {}, SHORTCUTS.map(([k, text]) => h("tr", {}, h("td", {}, h("kbd", {}, k)), h("td", {}, text))))), [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
-  } else if (key === "/" || key === "s") document.querySelector(".search input").focus();
+  if (key === "?") shortcutsDialog();
+  else if (key === "/" || key === "s") document.querySelector(".search input").focus();
   else if (go) location.hash = go;
   else if (key === "arrowleft" || key === "arrowright") document.querySelector(`[data-go=${key === "arrowleft" ? "previous" : "next"}]`)?.click();
   else return;
@@ -827,8 +971,19 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyThem
 applyTheme();
 
 async function loadPreferences() {
-  const r = await api("settings"), s = r.settings;
+  const [r, own] = await Promise.all([api("settings"), api("categories")]), s = r.settings;
   languages = r.languages;
+  categories = own;
+  langNames = null;
+  prefs.shortDate = s.ui_short_date.value;
+  prefs.longDate = s.ui_long_date.value;
+  prefs.instance = s.instance_name.value;
+  localStorage.languages = Object.keys(r.ui_languages).join(",");
+  if (s.ui_language.value !== localStorage.language || !loadPreferences.done) {
+    await loadLanguage(s.ui_language.value);
+    if (side) frame();
+    loadPreferences.done = true;
+  }
   prefs.relative = s.ui_relative_dates.value;
   prefs.hour12 = s.ui_time_format.value === "12h";
   localStorage.theme = s.ui_theme.value;
@@ -840,6 +995,7 @@ async function boot() {
   clearTimeout(pollTimer);
   document.querySelectorAll("dialog").forEach((d) => d.close());
   let s;
+  if (!loadPreferences.done) await loadLanguage(localStorage.language || "auto"); // so that the sign-in page has it too
   try {
     s = await api("session");
   } catch (e) {
@@ -852,6 +1008,7 @@ async function boot() {
   signature = "";
   frame();
   [status] = await Promise.all([api("status"), loadPreferences()]);
+  drawNav();
   showNow();
   await render();
   poll();
