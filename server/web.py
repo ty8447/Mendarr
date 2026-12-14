@@ -1,12 +1,12 @@
 """Web UI, JSON API and the webhooks."""
-import fnmatch, functools, hmac, json, logging, os, platform, re, shutil, sqlite3, subprocess, time, urllib.error, zlib
+import fnmatch, functools, hmac, json, logging, os, platform, re, shutil, sqlite3, subprocess, threading, time, urllib.error, zlib
 from urllib.parse import quote, urlsplit
 
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, backup, config, connections, db, issues, media, services
-from .engine import engine, health, log_buffer, plex, plex_ready
+from . import auth, backup, config, connections, db, issues, labels, media, services
+from .engine import NEXT, engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("mendarr")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -17,7 +17,7 @@ app.json.sort_keys = False
 PUBLIC = {"index", "static_file", "ping", "session", "setup", "login"}
 WEBHOOKS = {"webhook", "legacy_webhook", "seerr_webhook"}  # check the API key themselves
 KEY_ALLOWED = {"summary"}  # reachable with the API key instead of a login (dashboards such as Homepage)
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+CSP = ("default-src 'none'; media-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 
@@ -204,7 +204,7 @@ def end_sessions():
 FILTERS = {
     "needs_fix": "m.status='needs_fix'", "error": "m.status='error'", "no_preferred": "m.status='no_preferred'",
     "hardlinked": "m.status='hardlinked'", "fixed": "m.fixed_at IS NOT NULL", "manual": "m.status='manual'",
-    "unmonitored": "(m.monitored=0 OR t.monitored=0)",
+    "unmonitored": "(m.monitored=0 OR t.monitored=0)", "unlabeled": "m.unlabeled>0",
 }
 SORTS = {"name": "t.name COLLATE NOCASE {0}, t.year {0}", "year": "t.year {0}", "added": "t.added {0}, t.id {0}", "size": "size {0}", "files": "files {0}",
          "attention": "errors {0}, todo {0}, untagged {0}"}
@@ -386,6 +386,51 @@ def poster(tid):
     return Response(image, mimetype=image_type(image), headers={"Cache-Control": "private, max-age=86400"})
 
 
+# ---- audio without a language ----
+
+_listening = threading.BoundedSemaphore(2)  # each clip keeps a processor core busy for a moment
+
+
+@app.get("/api/files/<int:fid>/listen")
+def listen(fid):
+    m = file_or_404(fid)
+    nth, part = request.args.get("track", 0, int), request.args.get("part", .3, float)
+    if not 0 <= nth < len(media.audio_of(json.loads(m["tracks"] or "[]"))) or not 0 <= part < 1:
+        abort(404, "That track doesn't exist.")
+    if not config.allowed(m["path"]):
+        abort(403, "That file is outside the root folders.")
+    if not _listening.acquire(timeout=20):
+        abort(429, "Too many clips at once. Try again in a moment.")
+    try:
+        clip = media.sample(m["path"], nth, (m["duration"] or 0) * part)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        log.warning("could not make a clip of %s: %s", m["path"], e)
+        abort(422, "This part can't be played. Try another one.")
+    finally:
+        _listening.release()
+    return Response(clip, mimetype="audio/wav")
+
+
+@app.get("/api/unlabeled")
+def unlabeled():
+    page, size, level = page_number(), page_size(), request.args.get("filter", "")
+    if level not in ("", "likely", "guess", "none"):
+        abort(400, "Unknown filter.")
+    found = labels.groups()
+    shown = [g for g in found if not level or g["level"] == level]
+    return jsonify(items=shown[(page - 1) * size:page * size], total=len(shown), page=page, counts=labels.counts(found), files=sum(len(g["ids"]) for g in shown))
+
+
+@app.post("/api/unlabeled/apply")
+def apply_likely():
+    """Queue every likely suggestion."""
+    by = {}
+    for g in labels.groups():
+        if g["level"] == "likely":
+            by.setdefault(tuple(g["suggest"]), []).extend(g["ids"])
+    return jsonify(count=sum(engine.tag_unknown(ids, list(given)) for given, ids in by.items()))
+
+
 @app.get("/api/files")
 def files():
     """Single files with one status, for the Wanted pages."""
@@ -555,9 +600,23 @@ def summary():
 @app.get("/api/queue")
 def queue():
     page, size = page_number(), page_size()
-    items = db.rows("SELECT id, media_id, title_id, label, path, source, size, before, created FROM jobs WHERE state='queued' "
-                    "ORDER BY priority DESC, id LIMIT ? OFFSET ?", size, (page - 1) * size)
-    return paged(queued(), size, page, items)
+    items = db.rows("SELECT id, media_id, title_id, label, path, source, size, before, created, request FROM jobs WHERE state='queued' "
+                    f"ORDER BY {NEXT} LIMIT ? OFFSET ?", size, (page - 1) * size)
+    for j in items:  # languages that will be written into the file
+        j["languages"] = list(dict.fromkeys((json.loads(j.pop("request") or "{}").get("languages") or {}).values()))
+    ids = [r["id"] for r in db.rows(f"SELECT id FROM jobs WHERE state='queued' ORDER BY {NEXT}")]
+    return jsonify(items=items, total=len(ids), page=page, ids=ids if page == 1 else None)
+
+
+@app.post("/api/queue/move")
+def move_jobs():
+    data = body()
+    ids, to, after = data.get("ids"), data.get("to"), data.get("after")
+    if not isinstance(ids, list) or not 0 < len(ids) <= 50_000 or not all(type(i) is int for i in ids):
+        abort(400, "Select some files first.")
+    if to not in ("top", "bottom") and type(after) is not int:
+        abort(400, "Say where to move them.")
+    return jsonify(count=engine.move(ids, to, after))
 
 
 @app.delete("/api/queue/<int:job_id>")
