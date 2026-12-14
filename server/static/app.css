@@ -306,3 +306,7 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
   .head .btn span, .head > .grow { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } .toast, .status-mark { animation: none !important; } .spinner { animation-duration: 3s; } }
+.field .stack.full, .condition { grid-template-columns: minmax(0, 1fr); } .condition .row select { flex: 0 1 150px; min-width: 0; } .rules .rank { max-width: 760px; } .rules .rank li:first-child { border-color: var(--line); background: var(--card); } .rule.off .grow, .rule.off .label { opacity: .5; } .rule > input { flex: none; }
+.condition { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 4px; } .checks { gap: 6px 18px; flex-wrap: wrap; } [inert] { opacity: .5; } input[type="range"] { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); }
+@media (max-width: 640px) { .row.tight.rule { flex-wrap: wrap; } .rule > .grow { flex-basis: calc(100% - 40px); } }
+@media (max-width: 640px) { .track { grid-template-columns: auto minmax(0, 1fr); } .track select { grid-column: 1 / -1; width: 100%; } .tracks, .tracks .rank, .rank li { min-width: 0; grid-template-columns: minmax(0, 1fr); } .rank li > .grow { min-width: 0; } }

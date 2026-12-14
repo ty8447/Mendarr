@@ -43,15 +43,23 @@ async function wantedView(page) {
       await done(L`${plural((await bulk("fix", ids)).count, "file")} queued`);
     }
   };
+  const d = r.detect, hears = page === "no_preferred" && d.available;
+  const detect = async (ids) => detectStarted((await bulk("detect", ids)).count);
+  // Listened to every track: choosing a language opens the file with it filled in, to check and apply.
+  const heard = (f) => {
+    const busy = detectState(d, [f.id]), audio = f.tracks.filter((t) => t.type === "audio");
+    if (busy || !Object.keys(f.heard).length) return busy;
+    return h("div", { class: "stack heard" }, audio.map((t, i) => f.heard[i] && h("div", { class: "row tight" }, h("span", { class: "dim" }, L`Track ${i + 1}`), heardOptions(f.heard[i], t.lang, (lang) => fileDialog(f.id, { [t.id]: lang })))));
+  };
   const draw = (f) => {
     const box = h("input", { type: "checkbox", class: "pick", checked: picks.has(f.id), "aria-label": L`Select ${f.name}`, onchange: () => { if (box.checked) picks.set(f.id, f); else picks.delete(f.id); tr.classList.toggle("picked", box.checked); update(); } });
     const place = f.episode != null ? `${f.season ?? 0}x${String(f.episode).padStart(2, "0")}` : "";
     const tr = h("tr", { class: picks.has(f.id) ? "picked" : "" }, h("td", { class: "markcell" }, box),
       h("td", { class: "markcell" }, bookmark(f.monitored && f.title_monitored, f.name, async () => { await api(`files/${f.id}`, "PATCH", { monitored: !f.monitored }); render(true); })),
       h("td", {}, h("a", { class: "name", href: `#/title/${f.title_id}` }, txt(f.title)), " ", h("span", { class: "dim num" }, place || f.year || "")),
-      h("td", {}, page === "error" ? h("span", { class: "dim" }, f.detail) : lane(f.tracks, f.ranking)),
+      h("td", {}, page === "error" ? h("span", { class: "dim" }, f.detail) : lane(f.tracks, f.ranking), hears && heard(f)),
       h("td", { class: "num nowrap right" }, bytes(f.size)),
-      h("td", { class: "right" }, h("button", { class: "btn plain", title: "Details", "aria-label": L`Details of ${f.name}`, onclick: () => fileDialog(f.id) }, icon("details"))));
+      h("td", { class: "right" }, h("div", { class: "row tight end" }, hears && h("button", { class: "btn", "aria-label": L`Detect the language of ${f.name}`, disabled: d.file === f.id, onclick: act(() => detect([f.id])) }, icon("wave"), "Detect"), h("button", { class: "btn plain", title: "Details", "aria-label": L`Details of ${f.name}`, onclick: () => fileDialog(f.id) }, icon("details")))));
     return tr;
   };
   const view = { live: true, title, tools: [
@@ -59,11 +67,13 @@ async function wantedView(page) {
     page === "hardlinked" && button("wrench", "Fix Selected", fix, true),
     page === "error" && button("search", "Check", async (ids) => done(L`Checking ${plural((await bulk("check", ids)).count, "file")}`)),
     page === "no_preferred" && button("tag", "Set Language", () => languageDialog([...picks.values()], "the selected files", () => picks.clear()), true),
+    hears && (detectActive(d) ? detectStop() : button("wave", "Detect", detect)),
     button("bookmark", "Unmonitor Selected", async (ids) => done(L`${plural((await bulk("unmonitor", ids)).count, "file")} no longer monitored`), true),
     tool("scan", "Refresh", () => render(true))], nodes: [
+    ...(hears ? detectNotices(d) : []),
     r.total ? h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, h("th", { class: "markcell" }, all), h("th", { class: "markcell" }), ["Title", page === "error" ? "Problem" : "Audio, in playing order"].map((x) => h("th", {}, x)), h("th", { class: "right" }, "Size"), h("th", {}))), rows))
       : h("div", { class: "empty" }, h("h2", {}, nothing)),
-    page === "no_preferred" && r.total > 0 && h("p", { class: "dim" }, "These files have no track in a language from your ranking. Add their language under Settings > Profiles, or set the language of tracks that don't say which one they are."),
+    page === "no_preferred" && r.total > 0 && h("p", { class: "dim" }, "These files have no track in a language from your ranking. Add their language under Settings > Profiles, or press Detect to hear whether a track is labeled wrong or not at all."),
     r.total > 0 && endless(r, { path: "files", params, box: rows, draw, end: (x) => L`Total records: ${x.total.toLocaleString(locale)}` })] };
   update();
   return view;

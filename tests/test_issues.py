@@ -8,7 +8,7 @@ from werkzeug.serving import make_server
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_mendarr import Case, langs, make  # noqa: E402
-from server import config, connections, db, services  # noqa: E402
+from server import approvals, config, connections, db, services  # noqa: E402
 import server.engine as engine_module  # noqa: E402
 
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
@@ -29,6 +29,7 @@ class World:
     def __init__(self):
         self.issues, self.resolved, self.grabs, self.searches, self.methods = {}, [], [], [], set()
         self.queue, self.releases, self.down = [], {}, False
+        self.comments, self.refuse = [], False
         self.webhook = {"enabled": True, "types": 256 + 2048, "options": {"webhookUrl": "http://nas:8787/api/webhook/seerr?apikey=x"}}
         # Season 1 has 5 episodes on disk and a 6th that hasn't aired.
         self.episodes = [{"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "episodeFileId": 500 + n if n < 6 else 0,
@@ -81,6 +82,11 @@ def serve(w):
         w.resolved.append(i)
         w.issues[i]["status"] = 2
         return jsonify({})
+
+    @web.post("/api/v1/issue/<int:i>/comment")
+    def comment(i):
+        w.comments.append((i, request.json["message"]))
+        return ("no", 500) if w.refuse else jsonify({})
 
     @web.get("/api/v3/release")
     def find():
@@ -386,14 +392,14 @@ class ByHand(Issues):
         self.r.step()
         self.expect(1, "resolved")
         self.assertEqual(self.w.resolved, [1])
-        self.assertEqual(c.get("/api/issues").json["counts"], dict(open=0, working=0, attention=0, done=1))
+        self.assertEqual(c.get("/api/issues").json["counts"], dict(open=0, working=0, attention=0, approval=0, done=1))
         self.assertEqual(c.get("/api/issues?filter=done").json["total"], 1)
 
     def test_only_for_signed_in_people_and_gone_with_the_service(self):
         self.w.issue(1, 1, 2)
         self.poll()
         c = self.client(signed_in=False)
-        for method, path in (("get", ""), ("get", "/1"), ("post", "/check"), ("post", "/1/start"), ("post", "/1/stop"), ("post", "/1/resolve")):
+        for method, path in (("get", ""), ("get", "/1"), ("post", "/check"), ("post", "/1/start"), ("post", "/1/stop"), ("post", "/1/resolve"), ("post", "/decide"), ("post", "/preview")):
             self.assertEqual(getattr(c, method)("/api/issues" + path).status_code, 401, path)
         services.delete(db.value("SELECT id FROM services WHERE type='seerr'"))
         self.assertEqual((db.value("SELECT COUNT(*) FROM issues"), db.value("SELECT COUNT(*) FROM issue_log")), (0, 0))
@@ -404,3 +410,169 @@ class ByHand(Issues):
             self.assertIn(key, config.save({key: bad}))
         with mock.patch.dict(os.environ, ALLOWED_ISSUE_TYPES="VIDEO,AUDIO", POLL_MINUTES="5"):  # names overseerr-redownload used
             self.assertEqual((config.get("issue_types"), config.get("issues_poll_minutes")), (["video", "audio"], 5))
+
+
+def rule(action, *conditions, **more):
+    return dict(dict(on=True), name=more.pop("name", action), action=action, conditions=[dict(zip(("field", "op", "value"), c)) for c in conditions], **more)
+
+
+class Approvals(Issues):
+    auto = False
+
+    def setUp(self):
+        super().setUp()
+        self.paths = [make(self.file("tv", "Showtime", "Season 01", f"Showtime S01E0{n}.mkv"), ["eng"]) for n in range(1, 6)]
+        self.film = make(self.file("movies", "Film (1999)", "Film.mkv"), ["eng"])
+        self.scan()
+        db.run("UPDATE titles SET tvdb=11 WHERE kind='show'")
+        db.run("UPDATE titles SET tmdb=22 WHERE kind='movie'")
+        self.w.releases.update({102: [release("Show.S01E02-NEW", [102])], "movie": [release("Film-NEW")], "season": [release("Show.S01-PACK", [101, 102, 103, 104, 105], full=True)]})
+        self.c = self.client()
+
+    def set(self, *rules, **more):
+        self.assertEqual(config.save({"issue_rules": list(rules), **more}), {})
+
+    def decide(self, what, *refs, **more):
+        r = self.c.post("/api/issues/decide", json=dict(ids=[self.row(i)["id"] for i in refs], what=what, **more))
+        self.assertEqual(r.status_code, 200, r.json)
+        self.r.step()
+        return r.json["count"]
+
+    def test_waits_until_approved(self):
+        self.set(issues_approval=True, issues_auto=True)
+        self.w.issue(1, 1, 2)
+        self.w.issue(2, media="movie", type=4)
+        with mock.patch.object(connections, "notify") as told:
+            self.poll()
+            self.poll()
+        self.assertEqual([c.args for c in told.call_args_list], [("approval", "2 reported issues need your approval")])
+        self.expect(1, "approval", "Waiting for your approval")
+        self.assertEqual((self.w.searches, self.c.get("/api/issues").json["counts"]["approval"], self.c.get("/api/issues?filter=approval").json["total"]), ([], 2, 2))
+        self.set(issues_approval=False)  # what was held back stays held back
+        self.poll()
+        self.expect(1, "approval")
+        self.assertEqual(self.decide("approve", 1), 1)
+        self.expect(1, "searching")
+        self.expect(2, "approval")
+        self.assertEqual(self.w.grabs, ["Show.S01E02-NEW"])
+        self.assertEqual(self.decide("approve", 1), 0)  # being worked on already
+
+    def test_rejected_with_a_reason(self):
+        self.set(issues_approval=True)
+        self.w.issue(1, 1, 2)
+        self.w.issue(2, 1, 3)
+        self.poll()
+        self.assertEqual(self.decide("reject", 1, reason=" Plays fine here "), 1)
+        self.expect(1, "rejected", "Plays fine here")
+        self.decide("reject", 2)
+        self.expect(2, "rejected", "Rejected by you")
+        self.assertEqual((self.w.comments, self.w.resolved, self.w.searches), ([(1, "Plays fine here")], [1, 2], []))
+        self.poll()
+        self.expect(1, "rejected")
+        self.assertEqual(self.c.get("/api/issues").json["counts"], dict(open=0, working=0, attention=0, approval=0, done=2))
+        self.w.issues[1]["status"] = 1  # the reporter disagrees
+        self.poll()
+        self.expect(1, "approval")
+
+    def test_failed_reject_stays_open_and_never_repeats_the_comment(self):
+        self.set(issues_approval=True)
+        self.w.issue(1, 1, 2)
+        self.poll()
+        self.w.refuse = True
+        self.decide("reject", 1, reason="No")
+        self.expect(1, "approval", "Could not reject it")
+        self.w.refuse = False
+        with mock.patch.dict(self.w.issues, clear=True):  # the comment works, closing it doesn't
+            self.decide("reject", 1, reason="No")
+        self.expect(1, "approval", "Could not reject it")
+        self.decide("reject", 1, reason="No")
+        self.expect(1, "rejected")
+        self.assertEqual(self.w.comments, [(1, "No"), (1, "No")])  # the first was refused
+
+    def test_approval_survives_an_outage(self):
+        self.set(issues_approval=True)
+        self.w.issue(1, 1, 2)
+        self.poll()
+        self.w.down = True
+        self.decide("approve", 1)
+        self.expect(1, "new", "will try again")
+        self.w.down = False
+        self.poll()
+        self.expect(1, "searching")
+
+    def test_whole_show_only_when_said_for_that_one(self):
+        self.set(issues_approval=True)
+        self.w.issue(1)
+        self.w.issue(2, 1, 2)
+        self.poll()
+        self.decide("approve", 1, 2, whole_show=True)
+        self.expect(1, "blocked", "whole show")
+        self.decide("approve", 1, whole_show=True)
+        self.expect(1, "searching")
+
+    def test_first_fitting_rule_decides(self):
+        show = [("scope", "is", ["season", "show"])]
+        self.set(rule("ask", *show), rule("repair", ("kind", "is", ["show"])), rule("reject", ("text", "has", "TEST"), reason="Just a test"), rule("repair", on=False))
+        self.w.issue(1, 1, 2)
+        self.w.issue(2, 1)
+        self.w.issue(3, media="movie", text="a test, please ignore")
+        self.w.issue(4, media="movie")
+        self.poll()
+        for ref, status in ((1, "searching"), (2, "approval"), (3, "rejected"), (4, "new")):
+            self.expect(ref, status)
+        self.expect(2, "approval", 'because of the rule "ask"')
+        self.assertEqual(self.w.comments, [(3, "Just a test")])
+
+    def test_every_condition(self):
+        self.w.issue(1, 1, 2, text="Bild ruckelt")
+        self.w.issue(2, 1)
+        self.w.issue(3, media="movie")
+        self.poll()
+        db.run("UPDATE media SET size=3000000000")
+        self.assertEqual(config.save({"media_dirs": [self.file("tv"), self.file("movies")]}), {})
+        tv, movies = self.file("tv"), self.file("movies")
+        fits = lambda ref, *c: approvals.decide(self.row(ref), [rule("ask", *c)], False, False, [])[0] == "ask"
+        for ref, c in ((1, ("folder", "is", [tv])), (3, ("folder", "is", [movies])), (3, ("folder", "not", [tv])), (1, ("text", "has", "RUCKELT")), (1, ("text", "lacks", "ton")), (1, ("who", "has", "sam")),
+                       (2, ("files", "over", 4)), (1, ("files", "under", 2)), (2, ("size", "over", 14)), (1, ("size", "under", 4)), (1, ("title", "has", "sho")), (1, ("type", "is", ["video"])), (2, ("scope", "is", ["season"]))):
+            self.assertTrue(fits(ref, c), (ref, c))
+        for ref, c in ((1, ("folder", "not", [tv])), (3, ("folder", "is", [tv])), (2, ("files", "over", 5)), (1, ("size", "over", 4)), (1, ("type", "not", ["video"])), (1, ("title", "lacks", "SHOW")), (3, ("scope", "not", ["movie"]))):
+            self.assertFalse(fits(ref, c), (ref, c))
+        self.assertFalse(fits(1, ("folder", "is", [tv]), ("who", "has", "alex")))
+        self.assertTrue(fits(1))
+        db.run("UPDATE issues SET title_id=NULL")  # not in the library: nothing is known, so nothing fits
+        for c in (("folder", "is", [tv]), ("folder", "not", [tv]), ("size", "under", 4), ("files", "under", 9), ("title", "lacks", "x")):
+            self.assertFalse(fits(1, c), c)
+
+    def test_daily_limit(self):
+        self.set(issues_auto=True, issues_auto_limit=1)
+        self.w.issue(1, 1, 2)
+        self.w.issue(2, media="movie")
+        self.poll()
+        self.expect(1, "searching")
+        self.expect(2, "approval", "limit of 1 automatic repair a day")
+        self.decide("approve", 2)
+        self.expect(2, "searching")
+
+    def test_preview_changes_nothing(self):
+        self.w.issue(1, 1, 2)
+        self.w.issue(2, media="movie")
+        self.poll()
+        r = self.c.post("/api/issues/preview", json=dict(issue_rules=[rule("reject", ("kind", "is", ["movie"]), name="No films")], issues_auto=True))
+        self.assertEqual({i["label"]: (i["action"], i["rule"]) for i in r.json["items"]}, {"Showtime S01E02": ("repair", None), "Film": ("reject", "No films")})
+        self.expect(2, "new")
+        self.assertEqual((config.get("issue_rules"), self.w.resolved), ([], []))
+        self.assertEqual(self.c.post("/api/issues/preview", json=dict(issue_rules="x")).status_code, 400)
+
+    def test_bad_rules_and_requests(self):
+        for bad in ("x", [5], [rule("delete")], [rule("ask", ("path", "is", ["/"]))], [rule("ask", ("folder", "is", ["/etc"]))], [rule("ask", ("folder", "has", "tv"))], [rule("ask", ("scope", "is", []))], [rule("ask", ("scope", "is", [["movie"]]))],
+                    [rule("ask", ("text", "has", " "))], [rule("ask", ("text", "has", "x" * 201))], [rule("ask", ("size", "over", True))], [rule("ask", ("size", "over", float("nan")))], [rule("ask", ([], "is", 1))],
+                    [rule("ask", name="x" * 61)], [rule("reject", reason="x" * 1001)], [rule("ask")] * 101, [dict(rule("ask"), conditions="x")]):
+            self.assertIn("issue_rules", config.save({"issue_rules": bad}), str(bad)[:80])
+        self.set(rule("ask", ("size", "over", 1.5), junk=1, reason="not for this"))
+        self.assertEqual(config.get("issue_rules"), [dict(name="ask", on=True, action="ask", conditions=[dict(field="size", op="over", value=1.5)], reason="")])
+        for bad in ({}, dict(ids=[]), dict(ids=["1"], what="approve"), dict(ids=[1], what="delete"), dict(ids=[1], what="reject", reason=5), dict(ids=[1], what="reject", reason="x" * 1001)):
+            self.assertEqual(self.c.post("/api/issues/decide", json=bad).status_code, 400, bad)
+        self.assertEqual(self.c.post("/api/issues/decide", json=dict(ids=[999], what="approve")).json["count"], 0)
+        with mock.patch.dict(os.environ, ISSUE_RULES="{broken"), self.assertLogs("mendarr", "WARNING"):
+            db.run("DELETE FROM settings WHERE k='issue_rules'")
+            self.assertEqual(config.get("issue_rules"), [])
