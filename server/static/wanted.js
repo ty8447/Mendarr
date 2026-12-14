@@ -59,7 +59,7 @@ async function wantedView(page) {
       h("td", {}, h("a", { class: "name", href: `#/title/${f.title_id}` }, txt(f.title)), " ", h("span", { class: "dim num" }, place || f.year || "")),
       h("td", {}, page === "error" ? h("span", { class: "dim" }, f.detail) : lane(f.tracks, f.ranking), hears && heard(f)),
       h("td", { class: "num nowrap right" }, bytes(f.size)),
-      h("td", { class: "right" }, h("div", { class: "row tight end" }, hears && h("button", { class: "btn", "aria-label": L`Detect the language of ${f.name}`, disabled: d.file === f.id, onclick: act(() => detect([f.id])) }, icon("wave"), "Detect"), h("button", { class: "btn plain", title: "Details", "aria-label": L`Details of ${f.name}`, onclick: () => fileDialog(f.id) }, icon("details")))));
+      h("td", { class: "right" }, h("div", { class: "row tight end" }, hears && h("button", { class: "btn", "aria-label": L`Detect the language of ${f.name}`, disabled: d.files.includes(f.id), onclick: act(() => detect([f.id])) }, icon("wave"), "Detect"), h("button", { class: "btn plain", title: "Details", "aria-label": L`Details of ${f.name}`, onclick: () => fileDialog(f.id) }, icon("details")))));
     return tr;
   };
   const view = { live: true, title, tools: [

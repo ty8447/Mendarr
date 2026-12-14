@@ -97,7 +97,7 @@ async function turnOnRepairs(open) {
 }
 
 async function issueDialog(id) {
-  const i = await api(`issues/${id}`);
+  const i = await waiting(api(`issues/${id}`));
   const after = (say) => async () => { d.close(); toast(say, "info"); setTimeout(async () => { await poll(); render(true); }, 800); };
   const start = (options, say) => act(async () => { await api(`issues/${id}/start`, "POST", options); await after(say)(); });
   const whole = i.whole_show, open = !isDone(i) && !isWorking(i), undecided = ["approval", "new"].includes(i.status);

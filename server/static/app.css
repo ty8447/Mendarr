@@ -266,7 +266,7 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 .queue tr.dragging > td:first-child { box-shadow: inset 3px 0 var(--accent); } .queue .tucked { display: none; } .together { margin-top: 4px; background: var(--accent); color: var(--bg); }
 .grabbing, .grabbing * { cursor: grabbing !important; }
 .row.tight { gap: 10px; flex-wrap: nowrap; } .row.tight.end { justify-content: flex-end; gap: 8px; } .heard .row { flex-wrap: wrap; gap: 6px; } .btn.small { min-height: 28px; padding: 2px 9px; font-size: 13px; } .btn.small[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.spin { width: 14px; height: 14px; flex: none; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: turn 1s linear infinite; } .row.tight select { width: 150px; flex: none; } .player { width: 100%; }
+ .row.tight select { width: 150px; flex: none; } .player { width: 100%; }
 .status-mark { flex: none; width: 24px; height: 24px; border-radius: 50%; display: inline-grid; place-items: center; color: #fff; background: var(--mark); }
 .status-mark svg { width: 15px; height: 15px; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
 .ok { --mark: #1f8f52; } .bad { --mark: #cf3b30; } .info { --mark: #2f74b5; }
@@ -274,7 +274,7 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 .test { display: inline-flex; align-items: center; gap: 8px; }
 .test-result { display: inline-grid; place-items: center; width: 24px; height: 24px; }
 .test-result .status-mark { animation: pop .18s ease-out; }
-.spinner { width: 20px; height: 20px; border: 3px solid var(--track); border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
+
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 #toasts { position: fixed; inset: auto 18px 18px auto; margin: 0; padding: 0; border: 0; background: none; overflow: visible; color: inherit; width: min(340px, calc(100vw - 36px)); }
 #toasts:popover-open { display: grid; gap: 10px; }
@@ -310,3 +310,22 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 .condition { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 4px; } .checks { gap: 6px 18px; flex-wrap: wrap; } [inert] { opacity: .5; } input[type="range"] { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); }
 @media (max-width: 640px) { .row.tight.rule { flex-wrap: wrap; } .rule > .grow { flex-basis: calc(100% - 40px); } }
 @media (max-width: 640px) { .track { grid-template-columns: auto minmax(0, 1fr); } .track select { grid-column: 1 / -1; width: 100%; } .tracks, .tracks .rank, .rank li { min-width: 0; grid-template-columns: minmax(0, 1fr); } .rank li > .grow { min-width: 0; } }
+/* Waiting: a small turning film reel, and a film leader that counts down. */
+.spin, .spinner, .busy::after { display: inline-block; flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--accent); animation: turn 1.4s linear infinite;
+  -webkit-mask: radial-gradient(circle at 50% 50%, #0000 9%, #000 12% 100%), radial-gradient(circle at 50% 22%, #0000 13%, #000 16%), radial-gradient(circle at 78% 50%, #0000 13%, #000 16%), radial-gradient(circle at 50% 78%, #0000 13%, #000 16%), radial-gradient(circle at 22% 50%, #0000 13%, #000 16%);
+  -webkit-mask-composite: source-in; mask-composite: intersect; }
+.spinner { width: 22px; height: 22px; } .list-end .spin { margin-right: 8px; vertical-align: -3px; }
+.busy { position: relative; } .busy { animation: hush 0s .4s forwards; } .busy::after { content: ""; position: absolute; inset: 0; margin: auto; width: 20px; height: 20px; opacity: 0; animation: turn 1.4s linear infinite, appear .2s .4s forwards; }
+.leader { display: grid; justify-items: center; gap: 14px; padding: 12vh 20px; color: var(--dim); animation: appear .2s; } .late { opacity: 0; animation: appear .2s .4s forwards; }
+.curtain { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: #000a; color: #e1e2e3; } .curtain .leader { color: inherit; }
+.film { --hole: #e8e2d2; width: 250px; padding: 22px 0; border-radius: 6px; box-shadow: 0 10px 30px #0006; animation: wind .5s linear infinite;
+  background: repeating-linear-gradient(90deg, #0000 0 7px, var(--hole) 7px 18px, #0000 18px 25px) 0 6px / 100% 10px repeat-x, repeating-linear-gradient(90deg, #0000 0 7px, var(--hole) 7px 18px, #0000 18px 25px) 0 calc(100% - 6px) / 100% 10px repeat-x, #141210; }
+.frame { position: relative; height: 138px; overflow: hidden; color: #1c1916; animation: flicker 1.1s steps(1) infinite;
+  background: radial-gradient(circle, #0000 50px, #1c1916 51px 53px, #0000 54px 60px, #1c1916 61px 63px, #0000 64px), linear-gradient(#1c1916, #1c1916) center / 100% 1px no-repeat, linear-gradient(#1c1916, #1c1916) center / 1px 100% no-repeat, radial-gradient(circle, #efe9d9 30%, #b9b09a); }
+.frame i { position: absolute; inset: -80px; background: conic-gradient(#1c19165c var(--sweep), #0000 0); animation: sweep 1s linear infinite; }
+.frame b { position: absolute; inset: 0; display: grid; place-items: center; font-size: 74px; line-height: 1; font-weight: 700; opacity: 0; animation: count 3s steps(1) infinite; } .frame b:nth-of-type(2) { animation-delay: 1s; } .frame b:nth-of-type(3) { animation-delay: 2s; }
+@property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+@keyframes sweep { to { --sweep: 360deg; } } @keyframes count { 0% { opacity: 1; } 33.4% { opacity: 0; } } @keyframes wind { to { background-position: 25px 6px, 25px calc(100% - 6px), 0 0; } }
+@keyframes flicker { 0% { filter: none; } 30% { filter: brightness(.95); } 45% { filter: none; } 80% { filter: brightness(1.04); } } @keyframes appear { from { opacity: 0; } to { opacity: 1; } } @keyframes hush { to { color: #0000; } }
+@media (prefers-reduced-motion: reduce) { .film, .frame, .frame i { animation: none; } .spin, .busy::after { animation-duration: 4s, .2s; } }
+.btn.primary.busy::after { background: var(--on-accent); } .btn.danger.busy::after { background: var(--danger-text); }

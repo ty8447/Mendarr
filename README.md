@@ -39,6 +39,7 @@ that right after installing.
   **Detect** lets Mendarr listen: it averages up to 20 parts of 30 seconds from all over the file, skips music and silence, and
   lists the languages that score well, best first. When nobody speaks, it suggests **No Language**, the label for music only. Only clear results count as suggested. It runs on your own server with the
   small [whisper.cpp](https://github.com/ggml-org/whisper.cpp) model in the image, so no sound is sent anywhere.
+  It listens to three files at once; **Detect at Once** under Settings > Media Management (advanced) changes that.
 - **Activity:** live progress, speed and time left for the current file, pause, cancel, and history. Drag files in the queue to
   change their order, or select some (Shift selects a range) and move them to the top or bottom.
 - **Settings:** laid out like Sonarr: Media Management (root folders, dry run), Profiles (languages), Connect (Plex, the

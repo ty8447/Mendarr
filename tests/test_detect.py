@@ -3,7 +3,7 @@ import json, os, subprocess, unittest
 from unittest import mock
 
 from test_mendarr import Case, langs, make  # sets up the environment first
-from server import db, hearing, labels, media
+from server import config, db, hearing, labels, media
 
 
 def part(silent=.1, **languages):
@@ -114,11 +114,39 @@ class Detect(Case):
         with mock.patch.object(hearing, "judge", side_effect=RuntimeError("broken")), self.assertLogs("mendarr", "WARNING"):
             self.detect("Two")
         d = self.c.get("/api/unlabeled").json["detect"]
-        self.assertEqual((d["error"], d["file"], d["waiting"]), ("broken", None, []))
+        self.assertEqual((d["error"], d["files"], d["waiting"]), ("broken", [], []))
         self.c.post("/api/unlabeled/detect", json={})
         self.assertEqual(self.c.post("/api/unlabeled/detect/stop", json={}).status_code, 200)
         self.assertEqual(self.engine.to_hear, [])
         self.assertIsNone(hearing.listen(self.movie, 0, 600, lambda: True))
+
+    def test_several_files_at_once(self):
+        import threading, time
+        busy, most, lock = set(), [], threading.Lock()
+
+        def slow(path, *_):
+            with lock:
+                busy.add(path)
+                most.append(len(busy))
+            time.sleep(.15)
+            with lock:
+                busy.discard(path)
+            return dict(options=[], sure=False, sections=0, of=1)
+        for allowed in (2, 1):
+            most.clear()
+            db.run("DELETE FROM heard")
+            self.assertEqual(config.save({"detect_at_once": allowed}), {})
+            with mock.patch.object(hearing, "listen", slow):
+                self.assertGreaterEqual(self.c.post("/api/unlabeled/detect", json={}).json["count"], 4)
+
+                def work():
+                    while self.engine.to_hear or self.engine.hearing:
+                        self.engine._listener()
+                threads = [threading.Thread(target=work) for _ in range(4)]
+                [t.start() for t in threads]
+                [t.join(20) for t in threads]
+            self.assertEqual((max(most), self.engine.hearing, self.engine.to_hear), (allowed, set(), []))
+            self.assertGreaterEqual(db.value("SELECT COUNT(*) FROM heard"), 5)
 
     def test_requests(self):
         for groups in ("x", [5], ["x"] * 5001):
