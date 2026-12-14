@@ -240,7 +240,7 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 .timeline .status-mark { width: 20px; height: 20px; } .timeline .status-mark svg { width: 12px; height: 12px; }
 .card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; width: 100%; }
 .list-end { text-align: center; color: var(--dim); padding: 18px 0 6px; }
-.track { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; }
+.track { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; }
 .rank { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: 100%; max-width: 460px; } .tracks .rank { max-width: none; }
 .rank li { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 6px 4px 0; background: var(--card); border: 1px solid var(--line); border-radius: 4px; }
 .rank li:first-child { border-color: var(--accent); background: var(--picked); }
@@ -249,6 +249,13 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 .grip:hover { color: var(--text); } .grip svg { stroke-width: 3.2; stroke-linecap: round; } .dragging .grip { cursor: grabbing; }
 .place { min-width: 1.2em; color: var(--dim); }
 .tracks .t2 { color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+.pickbar.steady { min-height: 56px; } .pickbar.steady:has(> .dim) { position: static; background: none; box-shadow: none; padding-left: 0; }
+.queue tr { cursor: grab; user-select: none; } .queue tr:hover > td { background: var(--raise); } .queue tr.picked:hover > td { background: var(--picked); }
+.gripcell { width: 40px; padding: 0 0 0 4px !important; } .queue .grip { height: 44px; opacity: .45; } .queue tr:hover .grip, .queue .grip:focus-visible, .queue tr.dragging .grip { opacity: 1; color: var(--text); }
+.queue tr.dragging { position: relative; z-index: 6; box-shadow: 0 8px 26px #0009; } .queue tr.dragging > td { background: var(--raise) !important; border-bottom-color: transparent; }
+.queue tr.dragging > td:first-child { box-shadow: inset 3px 0 var(--accent); } .queue .tucked { display: none; } .together { margin-top: 4px; background: var(--accent); color: var(--bg); }
+.grabbing, .grabbing * { cursor: grabbing !important; }
+.row.tight { gap: 10px; flex-wrap: nowrap; } .row.tight select { width: 150px; flex: none; } .player { width: 100%; }
 .status-mark { flex: none; width: 24px; height: 24px; border-radius: 50%; display: inline-grid; place-items: center; color: #fff; background: var(--mark); }
 .status-mark svg { width: 15px; height: 15px; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
 .ok { --mark: #1f8f52; } .bad { --mark: #cf3b30; } .info { --mark: #2f74b5; }

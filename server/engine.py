@@ -8,6 +8,7 @@ log = logging.getLogger("mendarr")
 MAX_TRIES = 3
 CHANGELOG = "https://raw.githubusercontent.com/ty8447/mendarr/main/server/changelog.json"
 PRIORITY = {"scan": 0, "webhook": 1, "manual": 2}
+NEXT = "priority DESC, COALESCE(rank, 1000000000), id"  # order of the queue; rank is set once someone has moved things
 
 
 class LogBuffer(logging.Handler):
@@ -43,7 +44,7 @@ def health():
     """Things that need the user's attention: [{level, message, fix}]."""
     out = []
     add = lambda level, message, fix: out.append(dict(level=level, message=message, fix=fix))
-    for tool in ("mkvmerge", "ffmpeg", "ffprobe"):
+    for tool in ("mkvmerge", "mkvpropedit", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             add("error", f"{tool} is not installed", "Use the published container image, which includes it.")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -157,7 +158,7 @@ class Engine:
             if error:
                 db.run("UPDATE media SET status='error', detail=?, tries=tries+1 WHERE path=?", error[:500], path)
             else:
-                db.run("UPDATE media SET tracks=?, duration=? WHERE path=?", json.dumps(info["tracks"]), info["duration"], path)
+                db.run("UPDATE media SET tracks=?, duration=?, unlabeled=? WHERE path=?", json.dumps(info["tracks"]), info["duration"], db.unlabeled(info["tracks"]), path)
             return db.value("SELECT id FROM media WHERE path=?", path)
 
     def look(self, path, source="scan", force=False):
@@ -276,16 +277,22 @@ class Engine:
     def tag_unknown(self, media_ids, given):
         """Queue files to write languages into their audio tracks without one: the first gets given[0], the second given[1]
         and so on ("" leaves a track alone). Files with another number of such tracks are skipped."""
-        n = 0
-        for m in (db.one("SELECT id, tracks FROM media WHERE id=? AND status!='error' AND tracks IS NOT NULL", i) for i in media_ids):
-            unknown = [t["id"] for t in media.audio_of(json.loads(m["tracks"])) if t["lang"] == "und"] if m else []
-            if len(unknown) == len(given) and any(given):
-                languages = {str(i): code for i, code in zip(unknown, given) if code}
-                try:
-                    self.request_fix(m["id"], self.order_with(m["id"], languages), languages)
-                    n += 1
-                except ValueError:
-                    pass  # being fixed right now
+        n, rules, media_ids = 0, config.Rules(), list(media_ids)
+        for start in range(0, len(media_ids), 300):  # often thousands, so not one transaction each, nor one that blocks the rest
+            with db.transaction():
+                for i in media_ids[start:start + 300]:
+                    m = db.one("SELECT m.*, t.name, t.languages, t.original, t.requested_by FROM media m JOIN titles t ON t.id=m.title_id "
+                               "WHERE m.id=? AND m.status!='error' AND m.tracks IS NOT NULL", i)
+                    tracks = json.loads(m["tracks"]) if m else []
+                    unknown = [t["id"] for t in media.audio_of(tracks) if t["lang"] == "und"]
+                    if len(unknown) != len(given) or not any(given):
+                        continue
+                    languages = {i: code for i, code in zip(unknown, given) if code}
+                    tracks = [{**t, "lang": languages.get(t["id"], t["lang"])} for t in tracks]
+                    order = [t["id"] for t in rules.plan(tracks, m["path"], m["languages"], m["original"])[1] or media.audio_of(tracks)]
+                    db.run("DELETE FROM jobs WHERE media_id=? AND state='queued'", m["id"])
+                    n += self._enqueue(m, "manual", {"order": order, "languages": languages})  # 0 if it is being fixed right now
+            self.wake.set()
         return n
 
     def monitor_season(self, title_id, season, on):
@@ -301,6 +308,21 @@ class Engine:
         with db.transaction():
             db.run("UPDATE titles SET monitored=1, seasons_off=? WHERE id=?", json.dumps(seasons if which == "none" else []), title_id)
             db.run("UPDATE media SET monitored=? WHERE title_id=?", int(which == "all"), title_id)
+
+    def move(self, ids, to=None, after=None):
+        """Put queued jobs at the "top" or "bottom", or right after another one. They keep the order they have among each other."""
+        with db.transaction():
+            rows = db.rows(f"SELECT id, priority, rank FROM jobs WHERE state='queued' ORDER BY {NEXT}")
+            ids = set(ids)
+            moving, rest = [r for r in rows if r["id"] in ids], [r for r in rows if r["id"] not in ids]
+            at = len(rest) if to == "bottom" else 0 if to == "top" else next((i + 1 for i, r in enumerate(rest) if r["id"] == after), 0)
+            # What someone puts first stays ahead of files that are added automatically; elsewhere it counts as much as its neighbours.
+            priority = PRIORITY["manual"] if not at else rest[at]["priority"] if at < len(rest) else rest[at - 1]["priority"]
+            for i, r in enumerate([*rest[:at], *moving, *rest[at:]]):
+                new = priority if r["id"] in ids else r["priority"]
+                if (r["rank"], r["priority"]) != (i, new):
+                    db.run("UPDATE jobs SET rank=?, priority=? WHERE id=?", i, new, r["id"])
+        return len(moving)
 
     def cancel(self, job_id):
         """Remove a job. Automatic ones also stop being monitored, or the next scan would queue them again."""
@@ -464,7 +486,12 @@ class Engine:
                 order = [t["id"] for t in audio]
             def progress(n):
                 self.current.update(done=n, total=st.st_size, phase="Verifying" if n >= st.st_size * 0.995 else "Remuxing")
-            new = media.remux(path, info, order, languages, progress, lambda: self.cancel_id == job["id"] or self.stop.is_set())
+            audio, new = media.audio_of(info["tracks"]), None
+            tidy = len(audio) == 1 or [t["default"] for t in audio] == [True] + [False] * (len(audio) - 1)
+            if languages and tidy and order == [t["id"] for t in audio] and st.st_nlink == 1:  # a torrent's data must never change in place
+                new = media.relabel(path, info, {int(k): v for k, v in languages.items()})
+            if not new:
+                new = media.remux(path, info, order, languages, progress, lambda: self.cancel_id == job["id"] or self.stop.is_set())
             self.record(path, os.stat(path), new)
             manual = int(wanted(new["tracks"])[0] == "needs_fix")  # automatic rules would undo this choice
             db.run("UPDATE media SET fixed_at=?, tries=0, manual=? WHERE id=?", time.time(), manual, m["id"])
@@ -489,7 +516,7 @@ class Engine:
 
     def work_one(self):
         """Run the next job. Returns False if there was nothing to do."""
-        job = None if config.internal("paused") else db.one("SELECT * FROM jobs WHERE state='queued' ORDER BY priority DESC, id LIMIT 1")
+        job = None if config.internal("paused") else db.one("SELECT * FROM jobs WHERE state='queued' ORDER BY " + NEXT + " LIMIT 1")
         if self.changed and (not job or os.path.dirname(job["path"]) not in {os.path.dirname(p) for p in self.changed}):
             changed, self.changed = self.changed, set()
             self.refresh_plex({os.path.dirname(p) for p in changed})
