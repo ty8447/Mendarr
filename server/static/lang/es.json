@@ -938,5 +938,22 @@
  "Fix this chapter": "Corregir este capítulo",
  "That tab no longer exists.": "Esa pestaña ya no existe.",
  "There is already a tab with this name.": "Ya existe una pestaña con este nombre.",
- "There can be up to 50 tabs.": "Puede haber hasta 50 pestañas."
+ "There can be up to 50 tabs.": "Puede haber hasta 50 pestañas.",
+ "Listening to {}": "Escuchando {}",
+ "These are already in line to be listened to.": "Ya están en espera de ser escuchados.",
+ "Listening to parts of the file": "Escuchando partes del archivo",
+ "Waiting to be listened to": "En espera de ser escuchado",
+ "Choose {}": "Elegir {}",
+ "No clear speech found": "No se encontró voz clara",
+ "Heard speech in {} of {} parts{}": "Se oyó voz en {} de {} partes{}",
+ ", from {} of {}": ", de {} de {}",
+ "These files seem to be in different languages. Open the title to set them one by one.": "Estos archivos parecen estar en idiomas distintos. Abre el título para definirlos uno a uno.",
+ "Press Detect, or listen to it yourself": "Pulsa Detectar o escúchalo tú",
+ "Detect the language of {}": "Detectar el idioma de {}",
+ "Detect": "Detectar",
+ "Detect All": "Detectar todo",
+ "Stop Detecting": "Detener detección",
+ "A file could not be listened to: {}": "No se pudo escuchar un archivo: {}",
+ "Listening to parts of each file. {} done, {} to go.": "Escuchando partes de cada archivo. {} listos, faltan {}.",
+ "Language detection is not installed. Use the published container image, which includes it.": "La detección de idioma no está instalada. Usa la imagen de contenedor publicada, que la incluye."
 }

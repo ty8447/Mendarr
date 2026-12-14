@@ -938,5 +938,22 @@
  "Fix this chapter": "Corriger ce chapitre",
  "That tab no longer exists.": "Cet onglet n'existe plus.",
  "There is already a tab with this name.": "Un onglet porte déjà ce nom.",
- "There can be up to 50 tabs.": "Il peut y avoir jusqu'à 50 onglets."
+ "There can be up to 50 tabs.": "Il peut y avoir jusqu'à 50 onglets.",
+ "Listening to {}": "Écoute de {}",
+ "These are already in line to be listened to.": "Ils sont déjà en attente d'écoute.",
+ "Listening to parts of the file": "Écoute de parties du fichier",
+ "Waiting to be listened to": "En attente d'écoute",
+ "Choose {}": "Choisir {}",
+ "No clear speech found": "Aucune parole claire trouvée",
+ "Heard speech in {} of {} parts{}": "Paroles entendues dans {} parties sur {}{}",
+ ", from {} of {}": ", sur {} de {}",
+ "These files seem to be in different languages. Open the title to set them one by one.": "Ces fichiers semblent être dans des langues différentes. Ouvrez le titre pour les définir un par un.",
+ "Press Detect, or listen to it yourself": "Appuyez sur Détecter, ou écoutez vous-même",
+ "Detect the language of {}": "Détecter la langue de {}",
+ "Detect": "Détecter",
+ "Detect All": "Tout détecter",
+ "Stop Detecting": "Arrêter la détection",
+ "A file could not be listened to: {}": "Un fichier n'a pas pu être écouté : {}",
+ "Listening to parts of each file. {} done, {} to go.": "Écoute de parties de chaque fichier. {} terminés, {} restants.",
+ "Language detection is not installed. Use the published container image, which includes it.": "La détection de langue n'est pas installée. Utilisez l'image de conteneur publiée, qui l'inclut."
 }

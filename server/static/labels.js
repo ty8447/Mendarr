@@ -5,6 +5,7 @@ const LABEL_FILTERS = [["", "All", "all"], ["likely", "Suggested", "likely"], ["
 const LISTEN_PARTS = [.3, .5, .7, .15, .85];
 let labelState = { picks: new Map(), given: new Map() }; // group id -> group, group id -> languages chosen on this page
 
+const percent = (share) => (share * 100).toFixed(0) + "%";
 const trackText = (t) => [t.codec, channels(t.channels), t.title].filter(Boolean).join(", ");
 const languagePick = (value, label, change) => h("select", { "aria-label": label, onchange: (e) => change(e.target.value) }, h("option", { value: "", selected: !value }, "Choose"), languageOptions(value));
 
@@ -28,7 +29,9 @@ async function unlabeledView(p) {
       return n;
     });
   }) }, "Set Language");
+  const listenTo = r.detect.available ? h("button", { class: "btn", onclick: act(() => detect([...picks.values()])) }, icon("wave"), "Detect") : "";
   const update = () => {
+    if (listenTo) listenTo.hidden = !picks.size;
     const n = picks.size, boxes = rows.querySelectorAll(".pick").length;
     count.textContent = n ? L`${plural(files(), "file")} selected` : tr("Select files to set their language.");
     count.classList.toggle("dim", !n);
@@ -44,27 +47,50 @@ async function unlabeledView(p) {
     await poll();
     render(true);
   };
+  const d = r.detect, active = !!d.file || d.waiting.length > 0;
+  const detect = async (groups) => {
+    const n = (await api("unlabeled/detect", "POST", groups ? { groups: groups.map((g) => g.id) } : {})).count;
+    for (const g of groups || []) given.delete(g.id);
+    toast(n ? L`Listening to ${plural(n, "file")}` : "These are already in line to be listened to.", "info");
+    document.activeElement?.blur(); // so that the list can refresh itself
+    await poll();
+    render(true);
+  };
+  // What was heard: the languages that scored well, best first. Each is a button that chooses it.
+  const heardText = (g, choose) => {
+    if (g.ids.includes(d.file)) return h("div", { class: "row tight" }, h("span", { class: "spin" }), "Listening to parts of the file");
+    if (g.ids.some((i) => d.waiting.includes(i))) return h("div", { class: "dim" }, "Waiting to be listened to");
+    if (!g.listened) return null;
+    return h("div", { class: "stack heard" }, g.heard.map((x, i) => h("div", {},
+      h("div", { class: "row tight" }, g.tracks.length > 1 && h("span", { class: "dim" }, L`Track ${g.tracks[i].nth + 1}`), x ? x.options.map((o) => h("button", { type: "button", class: "btn small", "aria-pressed": String(chosen(g)[i] === o.lang), title: L`Choose ${langName(o.lang)}`, onclick: () => choose(i, o.lang) }, langName(o.lang), " ", h("span", { class: "num" }, percent(o.share)))) : "No clear speech found"),
+      x && h("div", { class: "help" }, L`Heard speech in ${x.sections} of ${x.of} parts${g.ids.length > 1 ? L`, from ${g.listened} of ${plural(g.ids.length, "file")}` : ""}`, x.differ && h("div", {}, "These files seem to be in different languages. Open the title to set them one by one.")))));
+  };
   const row = (g) => {
     const box = h("input", { type: "checkbox", class: "pick", checked: picks.has(g.id), "aria-label": L`Select ${g.title}`, onchange: () => { if (box.checked) picks.set(g.id, g); else picks.delete(g.id); tr.classList.toggle("picked", box.checked); update(); } });
     const choose = (i, v) => { const next = [...chosen(g)]; next[i] = v; given.set(g.id, next); if (v && !box.checked) box.click(); };
+    const heard = heardText(g, (i, v) => { selects[i].value = v; choose(i, v); tr.querySelectorAll(".heard button").forEach((b) => b.blur()); render(true); });
     const selects = g.tracks.map((t, i) => languagePick(chosen(g)[i], L`Language of ${trackText(t)} in ${g.title}`, (v) => choose(i, v)));
     const tr = h("tr", { class: picks.has(g.id) ? "picked" : "" }, h("td", { class: "markcell" }, box),
       h("td", { class: "issue-art" }, poster({ id: g.title_id, name: "", art: g.art })),
       h("td", {}, h("a", { class: "name", href: `#/title/${g.title_id}` }, txt(g.title)), " ", h("span", { class: "dim num" }, g.year || ""), h("div", { class: "help num" }, plural(g.ids.length, "file"))),
       h("td", {}, h("div", { class: "stack" }, g.tracks.map((t, i) => h("div", { class: "row tight" }, selects[i], h("span", { class: "dim" }, trackText(t)))))),
-      h("td", {}, h("span", { class: "st " + { likely: "good", guess: "todo", none: "wait" }[g.level] }, { likely: "Suggested", guess: "Check first", none: "No suggestion" }[g.level]), h("div", { class: "help" }, g.why || "Listen to it, then choose the language")),
-      h("td", { class: "right" }, h("button", { class: "btn", "aria-label": L`Listen to ${g.title}`, onclick: () => listenDialog({ title: g.title, ids: g.ids, tracks: g.tracks, languages: chosen(g), choose: (i, v) => { selects[i].value = v; choose(i, v); } }) }, icon("play"), "Listen")));
+      h("td", {}, h("span", { class: "st " + { likely: "good", guess: "todo", none: "wait" }[g.level] }, { likely: "Suggested", guess: "Check first", none: "No suggestion" }[g.level]), heard, g.why ? h("div", { class: "help" }, g.why) : !heard && h("div", { class: "help" }, d.available ? "Press Detect, or listen to it yourself" : "Listen to it, then choose the language")),
+      h("td", { class: "right" }, h("div", { class: "row tight end" }, d.available && h("button", { class: "btn", "aria-label": L`Detect the language of ${g.title}`, disabled: g.ids.includes(d.file), onclick: act(() => detect([g])) }, icon("wave"), "Detect"), h("button", { class: "btn", "aria-label": L`Listen to ${g.title}`, onclick: () => listenDialog({ title: g.title, ids: g.ids, tracks: g.tracks, languages: chosen(g), choose: (i, v) => { selects[i].value = v; choose(i, v); } }) }, icon("play"), "Listen"))));
     return tr;
   };
   const nothing = p.filter ? "Nothing here" : "Every audio track says which language it is";
   const result = {
     labels: true, live: () => !rows.contains(document.activeElement) || document.activeElement.type === "checkbox", title: "Unlabeled Audio", tools: [
       c.likely > 0 && tool("tag", L`Set ${c.likely.toLocaleString(locale)} Suggested`, () => write(c.likely, async () => (await api("unlabeled/apply", "POST", {})).count)),
+      d.available && (active ? tool("x", "Stop Detecting", async () => { await api("unlabeled/detect/stop", "POST", {}); await poll(); render(true); })
+        : d.left > 0 && tool("wave", "Detect All", () => detect())),
       tool("scan", "Refresh", () => render(true))],
     nodes: [
       h("p", { class: "dim" }, "Plex shows these tracks as Unknown, and can't choose them by language. Nothing is written until you set it."),
+      d.error && h("div", { class: "notice" }, L`A file could not be listened to: ${d.error}`),
+      active && h("div", { class: "notice about" }, h("div", {}, L`Listening to parts of each file. ${d.done} done, ${d.waiting.length + (d.file ? 1 : 0)} to go.`), bar(d.done / (d.done + d.waiting.length + (d.file ? 1 : 0)))),
       h("div", { class: "filters" }, LABEL_FILTERS.map(([k, l, n]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => { location.hash = url("wanted/unlabeled", { filter: k }); } }, l, h("span", { class: "num" }, ` ${c[n].toLocaleString(locale)}`)))),
-      ...(r.items.length ? [h("div", { class: "pickbar steady" }, count, many, set),
+      ...(r.items.length ? [h("div", { class: "pickbar steady" }, count, many, listenTo, set),
         h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, h("th", { class: "markcell" }, all), ["", "Title", "Language", "Why", ""].map((x) => h("th", {}, x)))), rows)),
         endless(r, { path: "unlabeled", params: p, box: rows, draw: row, end: (x) => L`${plural(x.files, "file")} in ${plural(x.total, "row")}` })]
         : [h("div", { class: "empty" }, h("h2", {}, nothing))])],

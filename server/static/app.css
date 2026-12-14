@@ -265,7 +265,8 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 .queue tr.dragging { position: relative; z-index: 6; box-shadow: 0 8px 26px #0009; } .queue tr.dragging > td { background: var(--raise) !important; border-bottom-color: transparent; }
 .queue tr.dragging > td:first-child { box-shadow: inset 3px 0 var(--accent); } .queue .tucked { display: none; } .together { margin-top: 4px; background: var(--accent); color: var(--bg); }
 .grabbing, .grabbing * { cursor: grabbing !important; }
-.row.tight { gap: 10px; flex-wrap: nowrap; } .row.tight select { width: 150px; flex: none; } .player { width: 100%; }
+.row.tight { gap: 10px; flex-wrap: nowrap; } .row.tight.end { justify-content: flex-end; gap: 8px; } .heard .row { flex-wrap: wrap; gap: 6px; } .btn.small { min-height: 28px; padding: 2px 9px; font-size: 13px; } .btn.small[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.spin { width: 14px; height: 14px; flex: none; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: turn 1s linear infinite; } .row.tight select { width: 150px; flex: none; } .player { width: 100%; }
 .status-mark { flex: none; width: 24px; height: 24px; border-radius: 50%; display: inline-grid; place-items: center; color: #fff; background: var(--mark); }
 .status-mark svg { width: 15px; height: 15px; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
 .ok { --mark: #1f8f52; } .bad { --mark: #cf3b30; } .info { --mark: #2f74b5; }

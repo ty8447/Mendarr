@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from . import db
 from .media import LANGUAGES, norm, plan
 
-VERSION = "3.3.1"
+VERSION = "3.4.0"
 
 ORIGINAL = "original"  # in a ranking: the language the title was made in, as known by Sonarr or Radarr
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
