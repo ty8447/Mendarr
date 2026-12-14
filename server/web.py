@@ -5,7 +5,7 @@ from urllib.parse import quote, urlsplit
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, backup, categories, config, connections, db, issues, labels, logfiles, media, services
+from . import auth, backup, categories, config, connections, db, hearing, issues, labels, logfiles, media, services
 from .engine import NEXT, engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("mendarr")
@@ -485,7 +485,28 @@ def unlabeled():
         abort(400, "Unknown filter.")
     found = labels.groups()
     shown = [g for g in found if not level or g["level"] == level]
-    return jsonify(items=shown[(page - 1) * size:page * size], total=len(shown), page=page, counts=labels.counts(found), files=sum(len(g["ids"]) for g in shown))
+    return jsonify(items=shown[(page - 1) * size:page * size], total=len(shown), page=page, counts=labels.counts(found), files=sum(len(g["ids"]) for g in shown),
+                   detect=dict(available=hearing.available(), file=engine.hearing, waiting=list(engine.to_hear), done=engine.heard_done,
+                               left=sum(labels.undecided(g) for g in found), error=engine.deaf_error))
+
+
+@app.post("/api/unlabeled/detect")
+def detect():
+    """Listen to some rows of the list, or to every row that has no sure suggestion and wasn't listened to."""
+    if not hearing.available():
+        abort(409, "Language detection is not installed. Use the published container image, which includes it.")
+    wanted = body().get("groups")
+    if wanted is not None and (not isinstance(wanted, list) or len(wanted) > 5000 or not all(isinstance(x, str) for x in wanted)):
+        abort(400, "Expected groups.")
+    wanted = wanted if wanted is None else set(wanted)
+    found = [g for g in labels.groups() if (g["id"] in wanted if wanted is not None else labels.undecided(g))]
+    return jsonify(count=engine.detect([i for g in found for i in labels.to_hear(g)]))
+
+
+@app.post("/api/unlabeled/detect/stop")
+def stop_detecting():
+    engine.stop_detecting()
+    return jsonify(ok=True)
 
 
 @app.post("/api/unlabeled/apply")
@@ -654,6 +675,7 @@ def status():
         cur = {**cur, "rate": rate, "eta": (cur["total"] - cur["done"]) / rate if cur["done"] > (cur["total"] or 0) * 0.01 else None}
     return jsonify(current=cur, queued=queued(), paused=bool(config.internal("paused")), scan=engine.scan,
                    checking=engine.intake.qsize() + engine.to_check.qsize(), dry_run=config.get("dry_run"), counts=counts(),
+                   hearing=dict(busy=bool(engine.hearing), waiting=len(engine.to_hear), done=engine.heard_done),
                    posters=db.value("SELECT COUNT(*) FROM titles WHERE art!=''"),
                    issues={**issues.counts(), "rev": engine.repairs.rev},
                    health=len([h for h in health() if h["level"] != "info"]))
