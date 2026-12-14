@@ -5,7 +5,7 @@ written without a person choosing it."""
 import json, os, re
 from collections import Counter, defaultdict
 
-from . import config, db, media
+from . import config, db, hearing, media
 
 NAMES = {name: code for code, (name, _) in media.LANGUAGES.items()}
 IN_TITLE = re.compile(r"\b(" + "|".join(NAMES) + r")\b", re.I)
@@ -64,7 +64,7 @@ def groups():
     """Files with unlabeled audio, together when they belong to one title and have the same suggestion."""
     global _cache
     state = (db._path, json.dumps([db.value(f"SELECT COUNT(*) || ' ' || COALESCE(SUM(m.id), 0) FROM media m WHERE m.unlabeled>0 AND NOT {ACTIVE}"),
-             db.value("SELECT COUNT(*) || ' ' || COUNT(original) FROM titles"), db.value("SELECT COUNT(*) FROM media"), config.get("preferred_languages"), config.roots()]))
+             db.value("SELECT COUNT(*) || ' ' || COUNT(original) FROM titles"), db.value("SELECT COUNT(*) FROM media"), db.value("SELECT COUNT(*) || ' ' || COALESCE(MAX(time), 0) FROM heard"), config.get("preferred_languages"), config.roots()]))
     if _cache[0] == state:
         return _cache[1]
     siblings = defaultdict(list)
@@ -95,8 +95,43 @@ def groups():
                                      tracks=[dict(nth=audio.index(t), codec=t["codec"], channels=t["channels"], title=t["title"]) for t in unknown]))
         g["ids"].append(m["id"])
     result = list(out.values())
+    heard = defaultdict(dict)
+    for r in db.rows("SELECT media_id, nth, result FROM heard"):
+        heard[r["media_id"]][r["nth"]] = json.loads(r["result"])
+    for g in result:
+        add_heard(g, [heard[i] for i in g["ids"] if i in heard])
     _cache = (state, result)
     return result
+
+
+def add_heard(g, files):
+    """What listening found goes before what was worked out from names. It is only "likely" when it was clear in every file
+    that was listened to, and nothing that is written down says otherwise."""
+    g["listened"], g["heard"] = len(files), [None] * len(g["tracks"])
+    for i, t in enumerate(g["tracks"]):
+        g["heard"][i] = hearing.combine([f[t["nth"]] for f in files if t["nth"] in f])
+    if not files:
+        return
+    before, said = list(g["suggest"]), g["level"]
+    for i, h in enumerate(g["heard"]):
+        if h:
+            g["suggest"][i] = h["options"][0]["lang"]
+    clear = all(h and h["sure"] for h in g["heard"])
+    against = said == "likely" and g["suggest"] != before
+    if clear and not against:
+        g["level"] = "likely"
+    elif any(g["heard"]) and not (said == "likely" and not against):
+        g["level"] = "guess" if all(g["suggest"]) else "none"
+
+
+def undecided(g):
+    return g["level"] != "likely" and not g["listened"]
+
+
+def to_hear(g):
+    """The files to listen to for a group: up to three, spread over it."""
+    ids = g["ids"]
+    return sorted({ids[0], ids[len(ids) // 2], ids[-1]}, key=ids.index)
 
 
 def counts(found):

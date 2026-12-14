@@ -1,7 +1,7 @@
 """Finds files, decides what needs fixing, and works through the queue one remux at a time."""
-import collections, glob, http.client, json, logging, os, queue, re, shutil, stat, threading, time, urllib.parse
+import collections, glob, http.client, json, logging, os, queue, re, shutil, stat, subprocess, threading, time, urllib.parse
 
-from . import backup, categories, config, connections, db, logfiles, media, services
+from . import backup, categories, config, connections, db, hearing, logfiles, media, services
 from .issues import Repairs
 
 log = logging.getLogger("mendarr")
@@ -90,6 +90,8 @@ class Engine:
         self.ran = {}                # task name: (started, seconds it took)
         self.reported = None         # health problems already notified about
         self.checks, self.to_check = {}, queue.Queue(maxsize=5000)  # media id: what a check of a broken file found
+        self.ears, self.to_hear, self.hearing = threading.Condition(), [], None  # files to listen to, and the one being heard
+        self.heard_done, self.deaf_error = 0, None
         self.changed = set()         # fixed files that the other apps haven't been told about
         self.service_data, self.service_errors, self.service_due = {}, {}, 0
         self.eval_lock = threading.RLock()
@@ -226,6 +228,7 @@ class Engine:
         changed = not row or (row["size"], row["mtime"]) != (st.st_size, st.st_mtime)
         if row and changed:
             self.checks.pop(row["id"], None)
+            db.run("DELETE FROM heard WHERE media_id=?", row["id"])
             db.run("UPDATE media SET manual=0, tries=0 WHERE id=?", row["id"])
         elif row and force:
             db.run("UPDATE media SET tries=0 WHERE id=?", row["id"])
@@ -786,6 +789,54 @@ class Engine:
         except queue.Empty:
             pass
 
+    def detect(self, media_ids):
+        """Listen to files soon, to find out which language their unlabeled tracks are in."""
+        with self.ears:
+            if not self.to_hear and not self.hearing:
+                self.heard_done, self.deaf_error = 0, None
+            waiting = {*self.to_hear, self.hearing}
+            new = [i for i in dict.fromkeys(media_ids) if i not in waiting][:5000 - len(self.to_hear)]
+            self.to_hear += new
+            self.ears.notify()
+        return len(new)
+
+    def stop_detecting(self):
+        with self.ears:
+            self.to_hear, self.hearing = [], None
+
+    def run_detect(self, media_id):
+        m = db.one("SELECT path, tracks, duration FROM media WHERE id=? AND status!='error'", media_id)
+        if not m or not config.allowed(m["path"]):
+            return
+        for nth, t in enumerate(media.audio_of(json.loads(m["tracks"] or "[]"))):
+            if t["lang"] != "und":
+                continue
+            found = hearing.listen(m["path"], nth, m["duration"], lambda: self.hearing != media_id)
+            if found is None:
+                return
+            with db.transaction():
+                if db.value("SELECT 1 FROM media WHERE id=? AND path=?", media_id, m["path"]):  # it may have just left the library
+                    db.run("INSERT OR REPLACE INTO heard(media_id, nth, result, time) VALUES(?,?,?,?)", media_id, nth, json.dumps(found), time.time())
+            log.debug("listened to %s, track %d: %s", m["path"], nth + 1, ", ".join(f"{o['lang']} {o['share']:.0%}" for o in found["options"]) or "no clear speech")
+
+    def _listener(self):
+        with self.ears:
+            if not self.to_hear:
+                self.ears.wait(1)
+            if not self.to_hear:
+                return
+            self.hearing = now = self.to_hear.pop(0)
+        try:
+            self.run_detect(now)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
+            self.deaf_error = str(e)[:200]
+            log.warning("could not listen to a file: %s", e)
+        finally:
+            with self.ears:
+                if self.hearing == now:
+                    self.hearing = None
+                    self.heard_done += 1
+
     def _posters(self):  # its own thread, so posters appear while a long scan is still running
         self.art_now.clear()
         self.sync_art()
@@ -842,7 +893,7 @@ class Engine:
         self.recover()
         self.enforce_folders()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker, self._checker, self._posters, self._housekeeping, self.repairs.loop):
+        for body in (self._scanner, self._intake, self._worker, self._checker, self._listener, self._posters, self._housekeeping, self.repairs.loop):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 

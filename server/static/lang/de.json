@@ -938,5 +938,22 @@
  "Fix this chapter": "Dieses Kapitel korrigieren",
  "That tab no longer exists.": "Diesen Reiter gibt es nicht mehr.",
  "There is already a tab with this name.": "Es gibt bereits einen Reiter mit diesem Namen.",
- "There can be up to 50 tabs.": "Es kann bis zu 50 Reiter geben."
+ "There can be up to 50 tabs.": "Es kann bis zu 50 Reiter geben.",
+ "Listening to {}": "{} werden angehört",
+ "These are already in line to be listened to.": "Diese warten bereits darauf, angehört zu werden.",
+ "Listening to parts of the file": "Teile der Datei werden angehört",
+ "Waiting to be listened to": "Wartet aufs Anhören",
+ "Choose {}": "{} wählen",
+ "No clear speech found": "Keine klare Sprache gefunden",
+ "Heard speech in {} of {} parts{}": "Sprache in {} von {} Teilen gehört{}",
+ ", from {} of {}": ", aus {} von {}",
+ "These files seem to be in different languages. Open the title to set them one by one.": "Diese Dateien scheinen in verschiedenen Sprachen zu sein. Öffne den Titel, um sie einzeln festzulegen.",
+ "Press Detect, or listen to it yourself": "Drücke Erkennen oder höre selbst hinein",
+ "Detect the language of {}": "Sprache von {} erkennen",
+ "Detect": "Erkennen",
+ "Detect All": "Alle erkennen",
+ "Stop Detecting": "Erkennung stoppen",
+ "A file could not be listened to: {}": "Eine Datei konnte nicht angehört werden: {}",
+ "Listening to parts of each file. {} done, {} to go.": "Teile jeder Datei werden angehört. {} fertig, {} übrig.",
+ "Language detection is not installed. Use the published container image, which includes it.": "Die Spracherkennung ist nicht installiert. Verwende das veröffentlichte Container-Image, das sie enthält."
 }
