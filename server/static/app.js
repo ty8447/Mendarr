@@ -224,9 +224,12 @@ const EXPLAIN = {
   no_preferred: "None of the audio tracks is tagged with a language in your ranking. If you know which track is right, pick it below and set its language.",
   manual: "You chose this track order, so automatic fixing leaves the file alone.", new: "This file will be read during the next scan.",
 };
+const NO_LANGUAGE = "zxx"; // a track nobody speaks in, such as an isolated score
+const langCode = (code) => (code === NO_LANGUAGE ? langName(code) : code).toUpperCase();
 let langNames = null; // in the language of the interface, as far as the browser knows them
 function langName(code) {
   if (code === "und") return tr("Unknown");
+  if (code === NO_LANGUAGE) return tr("No Language");
   if (code === "original") return tr("Original Language");
   if (!words._name || !languages[code]) return languages[code] || code;
   try {
@@ -248,9 +251,9 @@ function lane(tracks, ranking) {
   const audio = tracks.filter((t) => t.type === "audio");
   const want = ranking.find((l) => audio.some((t) => t.lang === l));
   return h("span", { class: "lane" }, audio.map((t) => h("span", { class: "trk" + (t.lang === want && !t.commentary ? " want" : ""), title: [langName(t.lang), t.title].filter(Boolean).join(", ") },
-    h("b", {}, t.lang.toUpperCase()), [t.codec, channels(t.channels)].filter(Boolean).join(" "))));
+    h("b", {}, langCode(t.lang)), [t.codec, channels(t.channels)].filter(Boolean).join(" "))));
 }
-const order = (s) => h("span", { class: "lane" }, (s || "").split("/").filter(Boolean).map((l) => h("span", { class: "trk" }, h("b", {}, l.toUpperCase()))));
+const order = (s) => h("span", { class: "lane" }, (s || "").split("/").filter(Boolean).map((l) => h("span", { class: "trk" }, h("b", {}, langCode(l)))));
 const bar = (f, big) => h("div", { class: "bar" + (big ? " big" : "") }, h("i", { style: { transform: `scaleX(${f})` } }));
 const fraction = (c) => (c.total ? Math.min(c.done / c.total, 1) : 0);
 
@@ -294,13 +297,13 @@ function gate(setup, minPassword) {
 const NAV = [
   ["library", "Library", "library", [["library?kind=movie", "Movies"], ["library?kind=show", "TV Shows"]]],
   ["wanted/needs_fix", "Wanted", "warn", [["wanted/needs_fix", "Needs Fixing"], ["wanted/hardlinked", "Waiting for Torrent"], ["wanted/no_preferred", "Language Not Found"], ["wanted/unlabeled", "Unlabeled Audio"], ["wanted/error", "Errors"]]],
-  ["issues", "Issues", "issues", [["issues", "Open"], ["issues?filter=attention", "Needs You"], ["issues?filter=done", "Done"]]],
+  ["issues", "Issues", "issues", [["issues", "Open"], ["issues?filter=approval", "Approvals"], ["issues?filter=attention", "Needs You"], ["issues?filter=done", "Done"]]],
   ["queue", "Activity", "activity", [["queue", "Queue"], ["history", "History"]]],
   ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/issues", "Issues"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
   ["system/status", "System", "system", [["system/status", "Status"], ["system/tasks", "Tasks"], ["system/backup", "Backup"], ["system/updates", "Updates"], ["system/events", "Events"], ["system/logs", "Log Files"]]],
 ];
 const SECTION = { library: 0, title: 0, wanted: 1, issues: 2, queue: 3, history: 3, settings: 4, system: 5 };
-let side, nowPanel, main, toolbar, queueBadge, healthBadges, issueBadge;
+let side, nowPanel, main, toolbar, queueBadge, healthBadges, issueBadge, approvalBadge;
 
 const navLink = (to, name, extra) => h("a", { href: "#/" + to, class: "sub" }, name, extra);
 function drawNav() { // the categories may have changed
@@ -315,11 +318,12 @@ function frame() {
   nowPanel = h("div", { class: "now" });
   queueBadge = h("span", { class: "badge num", hidden: true });
   issueBadge = h("span", { class: "badge num", hidden: true });
+  approvalBadge = h("span", { class: "badge alert num", hidden: true });
   healthBadges = [0, 1].map(() => h("span", { class: "badge alert num", hidden: true })); // on System, and on Status once that is unfolded
   side = h("aside", { class: "side", onclick: (e) => e.target.closest("a") && side.classList.remove("open") },
     h("a", { class: "brand", href: "#/library" }, h("img", { src: "static/logo.svg", alt: "Mendarr" })),
     h("nav", { "aria-label": "Main" }, NAV.map(([to, label, ic, subs]) => h("div", { class: "group" }, h("a", { href: "#/" + to }, icon(ic), label, ic === "activity" && queueBadge, ic === "issues" && issueBadge, ic === "system" && healthBadges[0]),
-      h("div", { class: "subs" }, subs.map(([sub, name]) => navLink(sub, name, sub === "system/status" && healthBadges[1])))))),
+      h("div", { class: "subs" }, subs.map(([sub, name]) => navLink(sub, name, sub === "system/status" ? healthBadges[1] : sub === "issues?filter=approval" && approvalBadge)))))),
     nowPanel);
   main = h("main", {});
   toolbar = h("div", { class: "toolbar", role: "toolbar", "aria-label": "Page actions" });
@@ -378,10 +382,11 @@ async function poll() {
       status = await api("status");
       showNow();
       view?.onStatus?.(status);
-      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0, status.issues, status.hearing]);
+      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0, status.issues, status.hearing, status.unlabeled]);
+      const live = typeof view?.live === "function" ? view.live() : view?.live;
       // Redraw lists when something changed, but never under an open dialog.
-      if (signature && s !== signature && (typeof view?.live === "function" ? view.live() : view?.live) && !document.querySelector("dialog, .menu-list:popover-open") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
-      if (!document.querySelector("dialog")) signature = s;
+      if (signature && s !== signature && live && !document.querySelector("dialog, .menu-list:popover-open") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
+      if (!document.querySelector("dialog") && (live || typeof view?.live !== "function")) signature = s; // a list that is being used right now is redrawn later
     } catch { /* the next poll tries again */ }
   }
   if (user) pollTimer = setTimeout(poll, status?.current || status?.scan.running || status?.checking || status?.hearing.busy ? 1200 : 5000);
@@ -392,9 +397,12 @@ function showNow() {
   const { current: c, scan, queued, paused } = status;
   queueBadge.hidden = !queued && !c;
   queueBadge.textContent = queued + (c ? 1 : 0);
-  issueBadge.hidden = !status.issues.open;
-  issueBadge.textContent = status.issues.open;
-  issueBadge.classList.toggle("alert", status.issues.attention > 0);
+  const { open, attention, approval } = status.issues; // what waits for approval goes before the number of open issues
+  issueBadge.hidden = !open;
+  issueBadge.textContent = approval || open;
+  issueBadge.classList.toggle("alert", attention + approval > 0);
+  approvalBadge.hidden = !approval;
+  approvalBadge.textContent = approval;
   for (const b of healthBadges) { b.hidden = !status.health; b.textContent = status.health; }
   nowPanel.replaceChildren(...(c ? [
     h("span", { class: "dim" }, c.phase), h("a", { class: "what", href: "#/queue", title: c.path }, txt(c.label)), bar(fraction(c)),
@@ -707,7 +715,7 @@ async function titleView(id) {
 
 // A list to put in order: drag the handle with a mouse or finger, or focus it and use the arrow keys.
 // items: anything; key(item): unique text; row(item): what to show; change(items): called after every change.
-function rankList(items, { key = (x) => x, name = key, row = name, change, remove }) {
+function rankList(items, { key = (x) => x, name = key, row = name, change, remove, empty }) {
   const list = h("ol", { class: "rank" });
   const commit = (next, focus) => {
     items = next;
@@ -727,7 +735,7 @@ function rankList(items, { key = (x) => x, name = key, row = name, change, remov
         commit(next, k);
       } }, icon("grip"));
       const li = h("li", { "data-key": k }, grip, h("span", { class: "place num" }, i + 1), h("div", { class: "grow" }, row(item)),
-        remove && items.length > 1 && h("button", { type: "button", class: "btn plain", title: "Remove", "aria-label": L`Remove ${name(item)}`, onclick: () => commit(items.filter((x) => x !== item)) }, icon("x")));
+        remove && (empty || items.length > 1) && h("button", { type: "button", class: "btn plain", title: "Remove", "aria-label": L`Remove ${name(item)}`, onclick: () => commit(items.filter((x) => x !== item)) }, icon("x")));
       grip.addEventListener("pointerdown", (e) => {
         if (e.button) return;
         grip.setPointerCapture(e.pointerId);
@@ -773,7 +781,7 @@ function languageRank(ranked, change) {
 }
 
 const languagesByName = () => Object.keys(languages).map((c) => [c, langName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
-const languageOptions = (selected) => languagesByName().map(([c, n]) => h("option", { value: c, selected: c === selected }, n));
+const languageOptions = (selected) => [[NO_LANGUAGE, tr("No Language (Music Only)")], ...languagesByName()].map(([c, n]) => h("option", { value: c, selected: c === selected }, n));
 
 async function historyDialog(t) {
   const r = await api(`history?title=${t.id}&size=200`);
@@ -820,7 +828,7 @@ function trouble(f, close) {
   return box;
 }
 
-async function fileDialog(id) {
+async function fileDialog(id, given = {}) { // given: languages to fill in, {track id: code}
   let f;
   try { f = await api(`files/${id}`); } catch (e) { return toast(e.message, true); }
   const audio = f.tracks.filter((t) => t.type === "audio"), others = f.tracks.filter((t) => t.type !== "audio" && t.type !== "other");
@@ -843,15 +851,20 @@ async function fileDialog(id) {
     apply.textContent = tr(proposal ? "Fix this file" : "Apply to file");
     apply.disabled = tidy || !!f.job;
   };
+  const setLanguage = async (t, lang) => {
+    if (lang === t.lang) delete retag[t.id]; else retag[t.id] = lang;
+    try {
+      if (!moved && audio.length > 1) wanted = (await api(`files/${id}/plan`, "POST", { languages: retag })).order; // follow the ranking until a track is dragged
+    } catch (e) { toast(e.message, true); }
+    showTracks();
+    update();
+  };
   const row = (t) => h("div", { class: "track" }, h("button", { type: "button", class: "btn plain", title: "Listen", "aria-label": L`Listen to track ${audio.indexOf(t) + 1}`, onclick: () => listenDialog({ title: f.name, ids: [f.id], tracks: [{ ...t, nth: audio.indexOf(t) }] }) }, icon("play")),
     h("span", {}, h("b", {}, langName(t.lang)), " ", [t.codec, channels(t.channels)].filter(Boolean).join(" "),
-      h("div", { class: "t2" }, [t.title, t.default && tr("default"), t.commentary && tr("commentary")].filter(Boolean).join(", "))),
-    h("select", { "aria-label": "Language", onchange: act(async (e) => {
-      if (e.target.value === t.lang) delete retag[t.id]; else retag[t.id] = e.target.value;
-      if (!moved && audio.length > 1) { wanted = (await api(`files/${id}/plan`, "POST", { languages: retag })).order; showTracks(); } // follow the ranking until a track is dragged
-      update();
-    }) },
-      !languages[t.lang] && h("option", { value: t.lang, selected: true }, langName(t.lang)),
+      h("div", { class: "t2" }, [t.title, t.default && tr("default"), t.commentary && tr("commentary")].filter(Boolean).join(", ")),
+      f.heard[audio.indexOf(t)] && h("div", { class: "row tight heard" }, h("span", { class: "dim" }, "Heard:"), heardOptions(f.heard[audio.indexOf(t)], retag[t.id] || t.lang, (lang) => setLanguage(t, lang)))),
+    h("select", { "aria-label": "Language", onchange: (e) => setLanguage(t, e.target.value) },
+      !languages[t.lang] && t.lang !== NO_LANGUAGE && h("option", { value: t.lang, selected: true }, langName(t.lang)),
       languageOptions(retag[t.id] || t.lang)));
   const list = h("div", { class: "stack" });
   const showTracks = () => list.replaceChildren(...(audio.length > 1 ? [rankList(wanted, { name: (i) => langName(byId.get(i).lang), row: (i) => row(byId.get(i)), change: (o) => { wanted = o; moved = true; update(); } })] : audio.map(row)));
@@ -872,6 +885,7 @@ async function fileDialog(id) {
     f.history.length > 0 && h("div", {}, h("h2", {}, "History"), f.history.map((j) => h("div", { class: "row" }, h("span", { class: "dim" }, when(j.finished)), jobResult(j)))),
   ]);
   update();
+  for (const [track, lang] of Object.entries(given)) if (byId.has(+track)) await setLanguage(byId.get(+track), lang);
 }
 
 // ---- activity ----
@@ -917,7 +931,7 @@ async function render(quiet) {
   if (here !== "library") picked = null;
   resume = places.get(location.hash)?.pages || 1;
   shownHash = location.hash;
-  const kind = new URLSearchParams(query).get("kind"), category = new URLSearchParams(query).get("category"), issueFilter = ["attention", "done"].find((f) => new URLSearchParams(query).get("filter") === f), target = "#/" + (here === "library" && category ? `library?category=${category}` : here === "library" && kind ? `library?kind=${kind}` : here === "issues" && issueFilter ? `issues?filter=${issueFilter}` : here === "system" ? `system/${arg || "status"}` : here === "wanted" ? `wanted/${arg || "needs_fix"}` : arg && here === "settings" ? `settings/${arg}` : here);
+  const kind = new URLSearchParams(query).get("kind"), category = new URLSearchParams(query).get("category"), issueFilter = ["approval", "attention", "done"].find((f) => new URLSearchParams(query).get("filter") === f), target = "#/" + (here === "library" && category ? `library?category=${category}` : here === "library" && kind ? `library?kind=${kind}` : here === "issues" && issueFilter ? `issues?filter=${issueFilter}` : here === "system" ? `system/${arg || "status"}` : here === "wanted" ? `wanted/${arg || "needs_fix"}` : arg && here === "settings" ? `settings/${arg}` : here);
   side.querySelectorAll(".group").forEach((g, i) => {
     g.classList.toggle("open", i === SECTION[here]);
     g.querySelectorAll("a").forEach((a) => (a.getAttribute("href") === target ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));

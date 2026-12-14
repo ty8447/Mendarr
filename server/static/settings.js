@@ -14,23 +14,33 @@ const SYSTEM_PAGES = [["status", "Status", systemStatus], ["tasks", "Tasks", tas
 const fieldset = (title, ...kids) => h("section", { class: "fieldset" }, h("h2", {}, title), kids);
 const advancedOn = () => localStorage.advanced === "true";
 
+// A setting's value as text.
+function settingText(k, v) {
+  const one = (x) => (/language(s|$)/.test(k) && !k.startsWith("ui") ? langName(x) : String(x));
+  if (typeof v === "boolean") return tr(v ? "On" : "Off");
+  if (v === "" || v == null || (typeof v === "object" && !Object.keys(v).length)) return tr("empty");
+  if (Array.isArray(v)) return v.map((x) => (typeof x === "object" ? x.name : one(x))).join(", ");
+  return typeof v === "object" ? Object.entries(v).map(([name, x]) => `${name}: ${[x].flat().map(one).join(", ")}`).join("; ") : one(v);
+}
+
 // One settings form: tracks edits, shows errors next to fields, and drives the Save button in the toolbar.
 function settingsForm(s) {
-  const changes = {}, errors = {}, controls = {}, saveButton = tool("save", "No Changes", save);
+  const changes = {}, errors = {}, controls = {}, resets = new Set(), origins = {}, saveButton = tool("save", "No Changes", save);
   saveButton.disabled = true;
   const refresh = () => {
-    const dirty = Object.keys(changes).length > 0;
+    const dirty = Object.keys(changes).length + resets.size > 0;
     saveButton.disabled = !dirty;
     saveButton.lastChild.textContent = tr(dirty ? "Save Changes" : "No Changes");
   };
-  const set = (k, v) => { if (JSON.stringify(v) === JSON.stringify(s[k].value)) delete changes[k]; else changes[k] = v; refresh(); };
+  const set = (k, v) => { if (resets.delete(k)) origins[k]?.(); if (JSON.stringify(v) === JSON.stringify(s[k].value)) delete changes[k]; else changes[k] = v; refresh(); };
   const unset = (k) => { delete changes[k]; refresh(); };
   async function save() {
-    if (changes.dry_run === false && !await confirmDialog("Turn Off Dry Run", L`Files that need fixing (currently ${status.counts.needs_fix.toLocaleString(locale)}) will be queued and rewritten one at a time. Each copy is checked before it replaces the original.`, "Save and Start Fixing")) return;
+    if ((changes.dry_run === false || (resets.has("dry_run") && !s.dry_run.container)) && !await confirmDialog("Turn Off Dry Run", L`Files that need fixing (currently ${status.counts.needs_fix.toLocaleString(locale)}) will be queued and rewritten one at a time. Each copy is checked before it replaces the original.`, "Save and Start Fixing")) return;
     Object.values(errors).forEach((e) => { e.hidden = true; });
-    const ranking = ["preferred_languages", "folder_languages", "same_language", "commentary_last", "untagged_language"].some((k) => k in changes);
+    const ranking = ["preferred_languages", "folder_languages", "same_language", "commentary_last", "untagged_language"].some((k) => k in changes || resets.has(k));
     try {
-      const r = await api("settings", "PUT", { changes });
+      const r = await api("settings", "PUT", { changes, reset: [...resets] });
+      resets.clear();
       Object.keys(changes).forEach((k) => delete changes[k]);
       toast(L`Saved.${r.queued ? L` ${plural(r.queued, "file")} queued.` : ranking ? L` ${plural(r.needs_fix, "file")} would be fixed.` : ""}`);
       await loadPreferences();
@@ -46,9 +56,19 @@ function settingsForm(s) {
     errors[k] = h("span", { class: "error-text", role: "alert", hidden: true });
     if (!control.id) control.id = id || "f-" + k;
     controls[k] = control;
+    // Going back to the container's value is a change like any other: it only counts once it is saved.
+    const origin = h("span", { class: "help" });
+    const choose = (on) => { if (on) { delete changes[k]; resets.add(k); } else resets.delete(k); origins[k](); refresh(); };
+    origins[k] = () => {
+      const on = resets.has(k), c = s[k].container;
+      control.inert = on;
+      origin.replaceChildren(...(on ? [c === undefined ? tr("The container value is used once you save.") : L`The container value is used once you save: ${settingText(k, c)}.`] : [L`Overrides the container variable ${s[k].variable}.`]), " ",
+        h("button", { type: "button", class: "link", onclick: () => choose(!on) }, on ? "Undo" : "Use container value"));
+    };
+    if (s[k]?.differs) origins[k]();
     return h("div", { class: "field" + (advanced ? " advanced" : ""), hidden: advanced && !advancedOn() }, h("label", { for: control.matches("input, select, textarea") ? control.id : null }, label),
       h("div", { class: "stack" }, control.type === "checkbox" ? h("label", { class: "check" }, control, h("span", { class: "help" }, help)) : [control, help && h("span", { class: "help" }, help)], errors[k],
-        s[k]?.differs && h("span", { class: "help" }, L`Overrides the container variable ${s[k].variable}. `, h("button", { class: "link", onclick: act(async () => { await api("settings", "PUT", { reset: [k] }); toast("Using the container value"); await loadPreferences(); await poll(); render(); }) }, "Use container value"))));
+        s[k]?.differs && origin));
   };
   const list = (text) => text.split(",").map((x) => x.trim()).filter(Boolean);
   return {
@@ -60,7 +80,7 @@ function settingsForm(s) {
       const box = h("div", { class: "under", hidden: !s[k].value }, kids);
       controls[k].addEventListener("change", (e) => { box.hidden = !e.target.checked; });
       return box;
-    }, dirty: () => Object.keys(changes).length > 0,
+    }, dirty: () => Object.keys(changes).length + resets.size > 0,
     toggle: (k, label, help, o) => field(k, label, h("input", { type: "checkbox", checked: s[k].value, onchange: (e) => set(k, e.target.checked) }), help, o),
     number: (k, label, help, o) => field(k, label, h("input", { type: "number", min: 0, class: "short", value: String(s[k].value), oninput: (e) => set(k, e.target.value === "" ? null : Number(e.target.value)) }), help, o),
     choice: (k, label, options, help, o) => field(k, label, h("select", { class: "medium", onchange: (e) => set(k, e.target.value) }, options.map(([v, l]) => h("option", { value: v, selected: s[k].value === v }, l))), help, o),

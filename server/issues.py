@@ -2,6 +2,7 @@
 
 Sonarr or Radarr download a *different* release, and an issue only counts as done once a new file has really taken
 the place of the old one. Nothing here ever deletes media: the old file stays until its replacement is imported.
+Settings decide whether an issue is worked on by itself or waits for approval; see approvals.py.
 An audio issue about a file whose tracks are merely in the wrong order is solved by putting them in order.
 
 One background thread does all the work. Webhooks only wake it, and it also checks on its own, so a missed webhook
@@ -12,13 +13,13 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
-from . import config, connections, db, services
+from . import approvals, config, connections, db, services
 
 log = logging.getLogger("mendarr")
 TYPES = {1: "video", 2: "audio", 3: "subtitles", 4: "other"}
 WORKING = ("searching", "fixing", "imported")
 ATTENTION = ("blocked", "gave_up")
-DONE = ("resolved", "closed")
+DONE = ("resolved", "closed", "rejected")
 SEARCH_TIMEOUT = 300      # an interactive search waits for every indexer
 EPISODE_SEARCH_LIMIT = 3  # more episodes than this in one season: search the season once
 MAX_REFUSED = 3
@@ -72,7 +73,7 @@ def version(quality):
 def counts():
     by = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM issues GROUP BY status")}
     total = lambda names: sum(by.get(n, 0) for n in names)
-    return dict(open=sum(by.values()) - total(DONE), working=total(WORKING), attention=total(ATTENTION), done=total(DONE))
+    return dict(open=sum(by.values()) - total(DONE), working=total(WORKING), attention=total(ATTENTION), approval=by.get("approval", 0), done=total(DONE))
 
 
 class Repairs:
@@ -88,6 +89,7 @@ class Repairs:
         self.notes = {}          # Seerr name: (level, what is wrong with its webhook, fix)
         self.errors = {}         # Seerr name: why its issues can't be read
         self.arrived = False
+        self.asked = []          # issues that were just found to need approval
         self.rev = 0             # goes up with every change, so open pages know when to redraw
 
     # ---- what the web UI and webhooks do; the thread does the rest ----
@@ -177,6 +179,7 @@ class Repairs:
             self.store(row)
         if old["status"] in DONE or (d["id"] in self.reopened and old["status"] not in WORKING):  # done with it, yet it is open
             row["job"] = None
+            db.run("UPDATE issues SET approved=0, auto_started=NULL, replied=NULL WHERE id=?", row["id"])
             self.say(row, "Opened again in Seerr", status="new")
 
     def poll(self):
@@ -196,16 +199,16 @@ class Repairs:
                 self.guarded(self.remember, s, d)
             ids = {d["id"] for d in found}
             self.reopened -= ids
-            for r in db.rows("SELECT id, ref FROM issues WHERE service=? AND status NOT IN ('resolved', 'closed')", s["id"]):
+            for r in db.rows("SELECT id, ref FROM issues WHERE service=? AND status NOT IN ('resolved', 'closed', 'rejected')", s["id"]):
                 if r["ref"] not in ids:
                     self.say(self.get(r["id"]), "Closed in Seerr", status="closed")
-        if config.get("issues_auto"):
-            types = config.get("issue_types")
-            for r in db.rows("SELECT id, type FROM issues WHERE status IN ('new', 'blocked') ORDER BY id"):
-                if r["type"] in types:
-                    self.guarded(self.begin, r["id"])
+        self.asked = []
+        for r in db.rows("SELECT id FROM issues WHERE status IN ('new', 'blocked') ORDER BY id"):
+            self.guarded(self.consider, r["id"])
+        if self.asked:
+            connections.notify("approval", f"{self.asked[0]} needs your approval" if len(self.asked) == 1 else f"{len(self.asked)} reported issues need your approval")
         self.advance_all()
-        db.run("DELETE FROM issues WHERE status IN ('resolved', 'closed') AND finished<?", time.time() - 180 * 86400)
+        db.run("DELETE FROM issues WHERE status IN ('resolved', 'closed', 'rejected') AND finished<?", time.time() - 180 * 86400)
 
     def advance_all(self):
         for r in db.rows("SELECT id FROM issues WHERE status IN ('searching', 'fixing', 'imported') ORDER BY id"):
@@ -213,8 +216,42 @@ class Repairs:
 
     # ---- starting ----
 
+    def consider(self, issue_id):
+        """Decide what happens to an issue nobody works on yet. One that waits for approval stays that way until a person
+        decides, also when the rules change, so that changing a setting never starts everything that was held back."""
+        row = self.get(issue_id)
+        if row["approved"]:
+            return self.begin(issue_id, how="approve")
+        action, rule = approvals.decide(row)
+        why = f', because of the rule "{rule["name"]}"' if rule else ""
+        if action == "repair" and not row["auto_started"]:
+            most = config.get("issues_auto_limit")
+            if most and row["status"] == "new" and db.value("SELECT COUNT(*) FROM issues WHERE auto_started>?", time.time() - 86400) >= most:
+                action, why = "ask", f". The limit of {most} automatic repair{'s' if most > 1 else ''} a day is reached"
+        if action == "repair":
+            self.begin(issue_id)
+            if not row["auto_started"] and self.get(issue_id)["status"] in WORKING:
+                db.run("UPDATE issues SET auto_started=? WHERE id=?", time.time(), issue_id)
+        elif row["status"] == "new" and action == "ask":
+            self.say(row, f"Waiting for your approval{why}", status="approval")
+            self.asked.append(row["label"])
+        elif row["status"] == "new" and action == "reject":
+            self.reject(row, rule["reason"], f'by the rule "{rule["name"]}"')
+
+    def reject(self, row, reason, by):
+        """Close an issue without doing anything about the file. Seerr has no field for a reason, so it is added as a comment."""
+        try:
+            s = services.get(row["service"])
+            if reason and row["replied"] != reason:
+                call(s, f"/api/v1/issue/{row['ref']}/comment", {"message": reason})
+                db.run("UPDATE issues SET replied=? WHERE id=?", reason, row["id"])  # so that trying again doesn't repeat it
+            call(s, f"/api/v1/issue/{row['ref']}/resolved", {})
+        except (Refused, Unreachable) as e:
+            return self.say(row, f"Could not reject it: {e}", "error")
+        self.say(row, f"Rejected {by}" + (f". The reason was added in Seerr: {reason}" if reason else ""), status="rejected")
+
     def begin(self, issue_id, how=None, whole_show=False):
-        """how: "order" or "search" when a person chose, None when starting on its own."""
+        """how: "order", "search" or "approve" (whichever fits) when a person chose, None when starting on its own."""
         row = self.get(issue_id)
         if not row or row["status"] in (*WORKING, *DONE):
             return
@@ -226,7 +263,7 @@ class Repairs:
         except NeedsYou as e:
             return self.say(row, str(e), "warning", "blocked")
         except (Refused, Unreachable) as e:
-            return self.say(row, f"Can't start yet, will try again: {e}", "error")
+            return self.say(row, f"Can't start yet, will try again: {e}", "error", "new" if row["status"] == "approval" else None)
         self.say(row, "Looking for another copy", status="searching")
         self.advance(issue_id)
 
@@ -288,7 +325,7 @@ class Repairs:
             if how == "order":
                 raise NeedsYou("None of the reported files needs its audio order fixed. If that is wrong, check the path map of " + s["name"])
             return False
-        if how != "order" and config.get("dry_run"):
+        if how is None and config.get("dry_run"):
             raise NeedsYou("The audio tracks are only in the wrong order. Choose Fix Audio Order to solve it without a download")
         for m in found:
             try:
@@ -539,6 +576,13 @@ class Repairs:
         if what == "begin":
             return self.begin(issue_id, **options)
         row = self.get(issue_id)
+        if what in ("approve", "reject"):
+            if row and row["status"] not in (*WORKING, *DONE):
+                if what == "reject":
+                    return self.reject(row, options["reason"], "by you")
+                db.run("UPDATE issues SET approved=1 WHERE id=?", issue_id)
+                self.begin(issue_id, how="approve", **options)
+            return
         if row and what == "stop" and row["status"] in WORKING:
             self.progress.pop(issue_id, None)
             self.say(row, "Stopped by you. What is already in the queue or the download client carries on", status="gave_up")

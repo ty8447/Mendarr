@@ -10,6 +10,7 @@ from . import config, db, hearing, media
 NAMES = {name: code for code, (name, _) in media.LANGUAGES.items()}
 IN_TITLE = re.compile(r"\b(" + "|".join(NAMES) + r")\b", re.I)
 IN_FILE = re.compile(r"(?<![A-Za-z])(" + "|".join(n.upper() for n in NAMES) + r")(?![A-Za-z])")  # release names shout it
+MUSIC = re.compile(r"\b(?:isolated (?:score|music)|(?:score|music) only|music (?:and|&) effects|m&e|instrumental|karaoke)\b", re.I)
 AFTER = re.compile(r"\bs\d{1,3}[ ._-]*e\d{1,4}|\b\d{1,2}x\d{2,3}\b|[(\[. ](?:19|20)\d{2}(?=[)\]. ]|$)", re.I)
 ACTIVE = "EXISTS (SELECT 1 FROM jobs j WHERE j.media_id=m.id AND j.state IN ('queued', 'running'))"
 _cache = (None, [])
@@ -39,6 +40,8 @@ def suggest(track, alone, path, original, siblings, folder):
     if named := {NAMES[x.title()] for x in IN_TITLE.findall(track["title"])}:
         if len(named) == 1:
             return named.pop(), "likely", f'The track is named "{track["title"][:60]}"'
+    if MUSIC.search(track["title"]) and not track["commentary"]:
+        return media.NO_LANGUAGE, "likely", f'The track is named "{track["title"][:60]}"'
     if not alone:
         return None, None, None  # which of several tracks is which can only be heard
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -64,7 +67,7 @@ def groups():
     """Files with unlabeled audio, together when they belong to one title and have the same suggestion."""
     global _cache
     state = (db._path, json.dumps([db.value(f"SELECT COUNT(*) || ' ' || COALESCE(SUM(m.id), 0) FROM media m WHERE m.unlabeled>0 AND NOT {ACTIVE}"),
-             db.value("SELECT COUNT(*) || ' ' || COUNT(original) FROM titles"), db.value("SELECT COUNT(*) FROM media"), db.value("SELECT COUNT(*) || ' ' || COALESCE(MAX(time), 0) FROM heard"), config.get("preferred_languages"), config.roots()]))
+             db.value("SELECT GROUP_CONCAT(id || COALESCE(original, '')) FROM titles"), db.value("SELECT COUNT(*) || ' ' || COALESCE(MAX(checked), 0) || ' ' || COALESCE(SUM(unlabeled), 0) FROM media"), db.value("SELECT COUNT(*) || ' ' || COALESCE(MAX(time), 0) FROM heard"), config.get("preferred_languages"), config.roots()]))
     if _cache[0] == state:
         return _cache[1]
     siblings = defaultdict(list)
@@ -113,14 +116,17 @@ def add_heard(g, files):
     if not files:
         return
     before, said = list(g["suggest"]), g["level"]
+    quiet = [not h and any(t["nth"] in f for f in files) for h, t in zip(g["heard"], g["tracks"])]
     for i, h in enumerate(g["heard"]):
         if h:
             g["suggest"][i] = h["options"][0]["lang"]
-    clear = all(h and h["sure"] for h in g["heard"])
+        elif quiet[i] and not before[i]:
+            g["suggest"][i] = media.NO_LANGUAGE  # nobody talks in any part, so most likely music; someone should check
+    clear = all(h["sure"] if h else q and b == media.NO_LANGUAGE for h, q, b in zip(g["heard"], quiet, before))
     against = said == "likely" and g["suggest"] != before
     if clear and not against:
         g["level"] = "likely"
-    elif any(g["heard"]) and not (said == "likely" and not against):
+    elif (any(g["heard"]) or any(quiet)) and not (said == "likely" and not against):
         g["level"] = "guess" if all(g["suggest"]) else "none"
 
 

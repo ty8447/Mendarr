@@ -5,7 +5,7 @@ from urllib.parse import quote, urlsplit
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, backup, categories, config, connections, db, hearing, issues, labels, logfiles, media, services
+from . import approvals, auth, backup, categories, config, connections, db, hearing, issues, labels, logfiles, media, services
 from .engine import NEXT, engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("mendarr")
@@ -318,6 +318,22 @@ def file_json(m):
                 hardlinked=(m["nlink"] or 1) > 1, job=m["job"], tracks=json.loads(m["tracks"] or "[]"))
 
 
+def with_heard(files):
+    """Add what listening to their tracks found: {number of the audio track: result}."""
+    for f in files:
+        f["heard"] = {r["nth"]: json.loads(r["result"]) for r in db.rows("SELECT nth, result FROM heard WHERE media_id=?", f["id"])}
+    return files
+
+
+def detecting():
+    return dict(available=hearing.available(), file=engine.hearing, waiting=list(engine.to_hear), done=engine.heard_done, error=engine.deaf_error)
+
+
+def need_hearing():
+    if not hearing.available():
+        abort(409, "Language detection is not installed. Use the published container image, which includes it.")
+
+
 def title_or_404(tid):
     return db.one("SELECT * FROM titles WHERE id=?", tid) or abort(404, "That title is no longer in the library.")
 
@@ -455,6 +471,7 @@ def poster(tid):
 
 # ---- audio without a language ----
 
+_clips = {}  # the last few, because a browser asks for the same one again when someone skips to another place in it
 _listening = threading.BoundedSemaphore(2)  # each clip keeps a processor core busy for a moment
 
 
@@ -466,16 +483,23 @@ def listen(fid):
         abort(404, "That track doesn't exist.")
     if not config.allowed(m["path"]):
         abort(403, "That file is outside the root folders.")
-    if not _listening.acquire(timeout=20):
+    key = (m["path"], m["size"], m["mtime"], nth, round(part, 4))
+    clip = _clips.get(key)
+    if clip is None and not _listening.acquire(timeout=20):
         abort(429, "Too many clips at once. Try again in a moment.")
     try:
-        clip = media.sample(m["path"], nth, (m["duration"] or 0) * part)
+        if clip is None:
+            try:
+                clip = media.sample(m["path"], nth, (m["duration"] or 0) * part)
+            finally:
+                _listening.release()
+            _clips[key] = clip
+            for old in list(_clips)[:-6]:
+                _clips.pop(old, None)
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
         log.warning("could not make a clip of %s: %s", m["path"], e)
         abort(422, "This part can't be played. Try another one.")
-    finally:
-        _listening.release()
-    return Response(clip, mimetype="audio/wav")
+    return Response(clip, mimetype="audio/wav").make_conditional(request, accept_ranges=True, complete_length=len(clip))
 
 
 @app.get("/api/unlabeled")
@@ -486,15 +510,13 @@ def unlabeled():
     found = labels.groups()
     shown = [g for g in found if not level or g["level"] == level]
     return jsonify(items=shown[(page - 1) * size:page * size], total=len(shown), page=page, counts=labels.counts(found), files=sum(len(g["ids"]) for g in shown),
-                   detect=dict(available=hearing.available(), file=engine.hearing, waiting=list(engine.to_hear), done=engine.heard_done,
-                               left=sum(labels.undecided(g) for g in found), error=engine.deaf_error))
+                   detect=dict(detecting(), left=sum(labels.undecided(g) for g in found)))
 
 
 @app.post("/api/unlabeled/detect")
 def detect():
     """Listen to some rows of the list, or to every row that has no sure suggestion and wasn't listened to."""
-    if not hearing.available():
-        abort(409, "Language detection is not installed. Use the published container image, which includes it.")
+    need_hearing()
     wanted = body().get("groups")
     if wanted is not None and (not isinstance(wanted, list) or len(wanted) > 5000 or not all(isinstance(x, str) for x in wanted)):
         abort(400, "Expected groups.")
@@ -529,7 +551,7 @@ def files():
     items = [{**file_json(m), "title": m["title"], "year": m["year"], "title_monitored": m["title_monitored"], "ranking": rules.ranking(m["path"], m["languages"], m["original"])}
              for m in db.rows(f"SELECT m.*, {JOB}, t.name title, t.year, t.languages, t.original, t.monitored title_monitored {sql} {order} LIMIT ? OFFSET ?", size, (page - 1) * size)]
     ids = [r["id"] for r in db.rows(f"SELECT m.id {sql} {order}")]
-    return jsonify(items=items, total=len(ids), page=page, ids=ids if page == 1 else None)
+    return jsonify(items=with_heard(items), total=len(ids), page=page, ids=ids if page == 1 else None, detect=detecting())
 
 
 @app.post("/api/files/bulk")
@@ -553,6 +575,9 @@ def bulk():
         for i in known[:5000]:
             engine.check(i)
         return jsonify(count=len(known))
+    if action == "detect":
+        need_hearing()
+        return jsonify(count=engine.detect([i for i in ids if db.value("SELECT 1 FROM media WHERE id=? AND (status='no_preferred' OR status!='error' AND unlabeled>0)", i)]))
     if action in ("monitor", "unmonitor"):
         with db.transaction():
             n = sum(db.run("UPDATE media SET monitored=? WHERE id=?", int(action == "monitor"), i).rowcount for i in ids)
@@ -560,7 +585,7 @@ def bulk():
         return jsonify(count=n)
     if action == "language":
         given = data.get("languages")
-        if not isinstance(given, list) or not any(given) or not all(isinstance(x, str) and (not x or x in media.LANGUAGES) for x in given):
+        if not isinstance(given, list) or not any(given) or not all(isinstance(x, str) and (not x or x in media.TAGS) for x in given):
             abort(400, "Choose a language from the list.")
         return jsonify(count=engine.tag_unknown(ids, given))
     abort(400, "Unknown action.")
@@ -570,7 +595,7 @@ def bulk():
 def file(fid):
     m = file_or_404(fid)
     t = title_or_404(m["title_id"])
-    f = file_json(m)
+    f = with_heard([file_json(m)])[0]
     audio = config.Rules().plan(f["tracks"], m["path"], t["languages"], t["original"])[1]
     f.update(check=engine.checks.get(fid), has_arr=any(services.TYPES[s["type"]]["group"] == "arr" for s in services.all()),
              title=t["name"], title_monitored=t["monitored"], proposed=[a["id"] for a in audio] if audio else None,
@@ -592,7 +617,7 @@ def edit_file(fid):
 
 def given_languages(data):
     langs = data.get("languages") or {}
-    if not isinstance(langs, dict) or not all(k.isdecimal() and isinstance(v, str) and v in media.LANGUAGES for k, v in langs.items()):
+    if not isinstance(langs, dict) or not all(k.isdecimal() and isinstance(v, str) and v in media.TAGS for k, v in langs.items()):
         abort(400, "Choose a language from the list.")
     return langs
 
@@ -676,6 +701,7 @@ def status():
     return jsonify(current=cur, queued=queued(), paused=bool(config.internal("paused")), scan=engine.scan,
                    checking=engine.intake.qsize() + engine.to_check.qsize(), dry_run=config.get("dry_run"), counts=counts(),
                    hearing=dict(busy=bool(engine.hearing), waiting=len(engine.to_hear), done=engine.heard_done),
+                   unlabeled=db.value(f"SELECT COUNT(*) || ' ' || COALESCE(SUM(m.id), 0) FROM media m WHERE m.unlabeled>0 AND NOT {labels.ACTIVE}"),
                    posters=db.value("SELECT COUNT(*) FROM titles WHERE art!=''"),
                    issues={**issues.counts(), "rev": engine.repairs.rev},
                    health=len([h for h in health() if h["level"] != "info"]))
@@ -1054,8 +1080,8 @@ def clear_log_files():
 
 # ---- reported issues ----
 
-ISSUE_FILTERS = {"": "i.status NOT IN ('resolved', 'closed')", "working": "i.status IN ('searching', 'fixing', 'imported')",
-                 "attention": "i.status IN ('blocked', 'gave_up')", "done": "i.status IN ('resolved', 'closed')"}
+ISSUE_FILTERS = {"": "i.status NOT IN ('resolved', 'closed', 'rejected')", "approval": "i.status='approval'", "working": "i.status IN ('searching', 'fixing', 'imported')",
+                 "attention": "i.status IN ('blocked', 'gave_up')", "done": "i.status IN ('resolved', 'closed', 'rejected')"}
 
 
 def issue_json(i):
@@ -1063,6 +1089,7 @@ def issue_json(i):
     if i["status"] == "fixing" and engine.current and engine.current.get("title_id") == i["title_id"] and engine.current.get("total"):
         progress = (min(1, engine.current["done"] / engine.current["total"]), "")
     return {**{k: i[k] for k in ("id", "type", "kind", "label", "who", "text", "title_id", "art", "status", "level", "detail", "opened", "finished")},
+            "whole_show": i["kind"] == "show" and not i["season"] and not approvals.EPISODE.search(i["text"] or ""),
             "progress": dict(part=progress[0], left=progress[1]) if progress else None}
 
 
@@ -1070,10 +1097,11 @@ def issue_json(i):
 def list_issues():
     page, size, where = page_number(), page_size(), ISSUE_FILTERS.get(request.args.get("filter", "")) or abort(400, "Unknown filter.")
     items = db.rows(f"SELECT i.*, t.art FROM issues i LEFT JOIN titles t ON t.id=i.title_id WHERE {where} ORDER BY i.finished DESC, "
-                    "CASE WHEN i.status IN ('searching', 'fixing', 'imported') THEN 0 WHEN i.status IN ('blocked', 'gave_up') THEN 1 ELSE 2 END, i.opened DESC, i.id "
+                    "CASE WHEN i.status IN ('searching', 'fixing', 'imported') THEN 0 WHEN i.status='approval' THEN 1 WHEN i.status IN ('blocked', 'gave_up') THEN 2 ELSE 3 END, i.opened DESC, i.id "
                     "LIMIT ? OFFSET ?", size, (page - 1) * size)
-    return jsonify(items=[issue_json(i) for i in items], total=db.value(f"SELECT COUNT(*) FROM issues i WHERE {where}"), page=page, counts=issues.counts(),
-                   connected=any(s["type"] == "seerr" for s in services.all()), auto=config.get("issues_auto"),
+    ids = [r["id"] for r in db.rows(f"SELECT i.id FROM issues i WHERE {where}")]
+    return jsonify(items=[issue_json(i) for i in items], total=len(ids), ids=ids if page == 1 else None, page=page, counts=issues.counts(),
+                   connected=any(s["type"] == "seerr" for s in services.all()), auto=config.get("issues_auto"), approval=config.get("issues_approval") or any(r["on"] for r in config.get("issue_rules")),
                    last_check=engine.repairs.last_check, errors=list(engine.repairs.errors.values()))
 
 
@@ -1087,8 +1115,7 @@ def one_issue(iid):
     s = services.get(i["service"])
     reorder = i["title_id"] and db.value("SELECT 1 FROM media WHERE title_id=? AND status='needs_fix' AND (?=0 OR season=?) AND (?=0 OR episode=?)",
                                          i["title_id"], i["season"] or 0, i["season"], i["episode"] or 0, i["episode"])
-    whole = i["kind"] == "show" and not i["season"] and not re.search(r"\bS\d{1,3}\s*E\d{1,3}\b", i["text"] or "", re.I)
-    return jsonify(**issue_json(i), reorder=bool(reorder), whole_show=whole, url=f"{s['url']}/issues/{i['ref']}" if s else None,
+    return jsonify(**issue_json(i), reorder=bool(reorder), url=f"{s['url']}/issues/{i['ref']}" if s else None,
                    log=db.rows("SELECT time, level, message FROM issue_log WHERE issue=? ORDER BY id DESC LIMIT 200", iid))
 
 
@@ -1096,6 +1123,38 @@ def one_issue(iid):
 def check_issues():
     engine.repairs.check_now()
     return jsonify(ok=True)
+
+
+@app.post("/api/issues/decide")
+def decide_issues():
+    """Approve or reject issues. A whole show is only replaced when that was said for this one issue."""
+    data = body()
+    ids, what, reason = data.get("ids"), data.get("what"), data.get("reason") or ""
+    if not isinstance(ids, list) or not 0 < len(ids) <= 1000 or not all(type(i) is int for i in ids):
+        abort(400, "Select some issues first.")
+    if what not in ("approve", "reject") or not isinstance(reason, str) or len(reason) > 1000:
+        abort(400, "The reason can have up to 1000 characters." if what == "reject" else "Choose what to do.")
+    ids = [i for i in dict.fromkeys(ids) if db.value("SELECT status FROM issues WHERE id=?", i) not in (None, *issues.WORKING, *issues.DONE)]
+    for i in ids:
+        engine.repairs.ask(what, i, **({"reason": reason.strip()} if what == "reject" else {"whole_show": len(ids) == 1 and data.get("whole_show") is True}))
+    log.info("%d issues: %s by %r", len(ids), what, g.user["username"] if g.user else "API key")
+    return jsonify(count=len(ids))
+
+
+@app.post("/api/issues/preview")
+def preview_rules():
+    """What these settings would do with the issues that are open now. Changes nothing."""
+    data, given = body(), {}
+    for key in ("issue_rules", "issues_approval", "issues_auto", "issue_types"):
+        try:
+            given[key] = config.validate(key, data[key]) if key in data else config.get(key)
+        except ValueError as e:
+            abort(400, str(e))
+    found = []
+    for i in db.rows("SELECT * FROM issues WHERE status NOT IN ('resolved', 'closed', 'rejected', 'searching', 'fixing', 'imported') ORDER BY opened DESC LIMIT 500"):
+        action, rule = approvals.decide(i, given["issue_rules"], given["issues_approval"], given["issues_auto"], given["issue_types"])
+        found.append(dict(label=i["label"], who=i["who"], type=i["type"], status=i["status"], action=action, rule=rule and rule["name"]))
+    return jsonify(items=found)
 
 
 @app.post("/api/issues/<int:iid>/start")
