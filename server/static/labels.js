@@ -13,12 +13,12 @@ const heardOptions = (x, current, choose) => {
   const button = (lang, ...more) => h("button", { type: "button", class: "btn small", "aria-pressed": String(current === lang), title: L`Choose ${langName(lang)}`, onclick: () => choose(lang) }, langName(lang), ...more);
   return x?.options.length ? x.options.map((o) => button(o.lang, " ", h("span", { class: "num" }, percent(o.share)))) : [h("span", {}, "No clear speech found"), button(NO_LANGUAGE)];
 };
-const detectActive = (d) => !!d.file || d.waiting.length > 0;
+const detectActive = (d) => d.files.length + d.waiting.length > 0;
 const detectNotices = (d) => [
   d.error && h("div", { class: "notice" }, L`A file could not be listened to: ${d.error}`),
-  detectActive(d) && h("div", { class: "notice about" }, h("div", {}, L`Listening to parts of each file. ${d.done} done, ${d.waiting.length + (d.file ? 1 : 0)} to go.`), bar(d.done / (d.done + d.waiting.length + (d.file ? 1 : 0))))];
+  detectActive(d) && h("div", { class: "notice about" }, h("div", {}, L`Listening to parts of each file. ${d.done} done, ${d.waiting.length + d.files.length} to go.`), bar(d.done / (d.done + d.waiting.length + d.files.length)))];
 const detectStop = () => tool("x", "Stop Detecting", async () => { await api("unlabeled/detect/stop", "POST", {}); await poll(); render(true); });
-const detectState = (d, ids) => (ids.includes(d.file) ? h("div", { class: "row tight" }, h("span", { class: "spin" }), "Listening to parts of the file")
+const detectState = (d, ids) => (ids.some((i) => d.files.includes(i)) ? h("div", { class: "row tight" }, h("span", { class: "spin" }), "Listening to parts of the file")
   : ids.some((i) => d.waiting.includes(i)) ? h("div", { class: "dim" }, "Waiting to be listened to") : null);
 async function detectStarted(n) {
   toast(n ? L`Listening to ${plural(n, "file")}` : "These are already in line to be listened to.", "info");
@@ -91,7 +91,7 @@ async function unlabeledView(p) {
       h("td", {}, h("a", { class: "name", href: `#/title/${g.title_id}` }, txt(g.title)), " ", h("span", { class: "dim num" }, g.year || ""), h("div", { class: "help num" }, plural(g.ids.length, "file"))),
       h("td", {}, h("div", { class: "stack" }, g.tracks.map((t, i) => h("div", { class: "row tight" }, selects[i], h("span", { class: "dim" }, trackText(t)))))),
       h("td", {}, h("span", { class: "st " + { likely: "good", guess: "todo", none: "wait" }[g.level] }, { likely: "Suggested", guess: "Check first", none: "No suggestion" }[g.level]), heard, g.why ? h("div", { class: "help" }, g.why) : !heard && h("div", { class: "help" }, d.available ? "Press Detect, or listen to it yourself" : "Listen to it, then choose the language")),
-      h("td", { class: "right" }, h("div", { class: "row tight end" }, d.available && h("button", { class: "btn", "aria-label": L`Detect the language of ${g.title}`, disabled: g.ids.includes(d.file), onclick: act(() => detect([g])) }, icon("wave"), "Detect"), h("button", { class: "btn", "aria-label": L`Listen to ${g.title}`, onclick: () => listenDialog({ title: g.title, ids: g.ids, tracks: g.tracks, languages: chosen(g), choose: chooseAnew }) }, icon("play"), "Listen"))));
+      h("td", { class: "right" }, h("div", { class: "row tight end" }, d.available && h("button", { class: "btn", "aria-label": L`Detect the language of ${g.title}`, disabled: g.ids.some((i) => d.files.includes(i)), onclick: act(() => detect([g])) }, icon("wave"), "Detect"), h("button", { class: "btn", "aria-label": L`Listen to ${g.title}`, onclick: () => listenDialog({ title: g.title, ids: g.ids, tracks: g.tracks, languages: chosen(g), choose: chooseAnew }) }, icon("play"), "Listen"))));
     return tr;
   };
   const nothing = p.filter ? "Nothing here" : "Every audio track says which language it is";
@@ -127,7 +127,7 @@ function listenDialog({ title, ids, tracks, languages: given = [], choose }) {
   const load = () => {
     place.value = Math.round(at * 100);
     percentText.textContent = `${place.value}%`;
-    note.textContent = tr("Getting a clip");
+    note.replaceChildren(h("span", { class: "row tight" }, h("span", { class: "spin" }), "Getting a clip"));
     if (tabs) [...tabs.children].forEach((b, i) => b.setAttribute("aria-pressed", String(i === track)));
     player.src = `api/files/${ids[file]}/listen?track=${tracks[track].nth}&part=${at}`;
   };

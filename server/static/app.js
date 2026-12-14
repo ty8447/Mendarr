@@ -140,16 +140,25 @@ async function api(path, method = "GET", data) {
 }
 
 // Runs an action from a button: disables it meanwhile and reports problems.
+// A film leader that counts down while a page or a window is being loaded. It only shows up when that takes a moment.
+const loader = () => h("div", { class: "leader", role: "status" }, h("div", { class: "film", "aria-hidden": "true" }, h("div", { class: "frame" }, h("i"), ["3", "2", "1"].map((n) => h("b", {}, n)))), h("span", {}, "Loading"));
+async function waiting(promise) {
+  const box = h("div", { class: "curtain", popover: "manual" }, loader()), timer = setTimeout(() => { document.body.append(box); box.showPopover(); }, 300);
+  try { return await promise; } finally { clearTimeout(timer); box.remove(); }
+}
+
 const act = (fn) => async (e) => {
   const b = e.currentTarget;
   e.stopPropagation();
   b.disabled = true;
+  b.classList.add("busy");
   try {
     await fn(e);
   } catch (err) {
     toast(err.message, true);
   } finally {
     b.disabled = false;
+    b.classList.remove("busy");
   }
 };
 
@@ -481,7 +490,7 @@ function endless(first, { path, params, box, draw, end }) {
   box.append(...first.items.map(draw));
   const foot = h("div", { class: "list-end num", role: "status" });
   const more = () => page * PAGE < first.total;
-  const note = () => foot.replaceChildren(more() ? "Loading more" : end(first));
+  const note = () => foot.replaceChildren(...(more() ? [h("span", { class: "spin" }), tr("Loading more")] : [end(first)]));
   const next = async () => {
     if (loading || !more()) return;
     loading = true;
@@ -608,7 +617,7 @@ function tabsDialog() {
 
 async function categoryDialog(item) {
   let folders;
-  try { folders = await api("categories/folders"); } catch (e) { return toast(e.message, true); }
+  try { folders = await waiting(api("categories/folders")); } catch (e) { return toast(e.message, true); }
   const chosenFolders = new Set(item?.folders || []);
   for (const path of chosenFolders) if (!folders.some((f) => f.path === path)) folders.push({ path, titles: 0 });
   let typed = !!item;
@@ -784,7 +793,7 @@ const languagesByName = () => Object.keys(languages).map((c) => [c, langName(c)]
 const languageOptions = (selected) => [[NO_LANGUAGE, tr("No Language (Music Only)")], ...languagesByName()].map(([c, n]) => h("option", { value: c, selected: c === selected }, n));
 
 async function historyDialog(t) {
-  const r = await api(`history?title=${t.id}&size=200`);
+  const r = await waiting(api(`history?title=${t.id}&size=200`));
   const d = modal(L`History - ${t.name}`, r.items.length ? h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, ["", "File", "Result", "When"].map((x) => h("th", {}, x)))),
     h("tbody", {}, r.items.map((j) => h("tr", {}, h("td", { class: "markcell" }, statusMark(RESULT[j.state] || "info")), h("td", {}, j.path.split("/").pop()), h("td", {}, jobResult(j)), h("td", { class: "nowrap", title: full(j.finished) }, ago(j.finished))))))) : h("p", {}, "Nothing has been changed here yet."),
   [h("button", { class: "btn", onclick: () => d.close() }, "Close")]);
@@ -830,7 +839,7 @@ function trouble(f, close) {
 
 async function fileDialog(id, given = {}) { // given: languages to fill in, {track id: code}
   let f;
-  try { f = await api(`files/${id}`); } catch (e) { return toast(e.message, true); }
+  try { f = await waiting(api(`files/${id}`)); } catch (e) { return toast(e.message, true); }
   const audio = f.tracks.filter((t) => t.type === "audio"), others = f.tracks.filter((t) => t.type !== "audio" && t.type !== "other");
   const retag = {};
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
@@ -936,6 +945,7 @@ async function render(quiet) {
     g.classList.toggle("open", i === SECTION[here]);
     g.querySelectorAll("a").forEach((a) => (a.getAttribute("href") === target ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
   });
+  const curtain = quiet ? 0 : setTimeout(() => { if (mine === renderId) { toolbar.hidden = true; main.replaceChildren(loader()); } }, 250);
   try {
     const v = await VIEWS[here](arg, Object.fromEntries(new URLSearchParams(query)));
     if (mine !== renderId || !user) return;
@@ -951,7 +961,7 @@ async function render(quiet) {
     view = null;
     toolbar.hidden = true;
     main.replaceChildren(h("div", { class: "empty" }, h("h2", {}, e.message), h("button", { class: "btn", onclick: () => render() }, "Try again")));
-  }
+  } finally { clearTimeout(curtain); }
 }
 let lastY = 0; // where the page was before the browser jumps for a new address
 addEventListener("scroll", () => { if (location.hash === shownHash) lastY = scrollY; }, { passive: true });
@@ -1020,6 +1030,7 @@ async function boot() {
   clearTimeout(pollTimer);
   document.querySelectorAll("dialog").forEach((d) => d.close());
   let s;
+  root.replaceChildren(h("div", { class: "late" }, loader()));
   if (!loadPreferences.done) await loadLanguage(localStorage.language || "auto"); // so that the sign-in page has it too
   try {
     s = await api("session");
@@ -1032,6 +1043,7 @@ async function boot() {
   view = null;
   signature = "";
   frame();
+  main.replaceChildren(h("div", { class: "late" }, loader()));
   [status] = await Promise.all([api("status"), loadPreferences()]);
   drawNav();
   showNow();

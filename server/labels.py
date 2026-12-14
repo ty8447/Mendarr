@@ -74,10 +74,10 @@ def groups():
     for r in db.rows("SELECT title_id, tracks FROM media WHERE unlabeled=0 AND tracks IS NOT NULL AND title_id IN (SELECT title_id FROM media WHERE unlabeled>0)"):
         siblings[r["title_id"]].append(r)
     siblings = {k: first_languages(v) for k, v in siblings.items()}
-    folders, out = {}, {}
+    folders, out, roots = {}, {}, config.roots()
 
     def folder_of(path):
-        root = next((r for r in config.roots() if config.inside(path, [r])), None)
+        root = next((r for r in roots if config.inside(path, [r])), None)
         if root not in folders:
             folders[root] = first_languages(db.rows("SELECT tracks FROM media WHERE unlabeled=0 AND tracks IS NOT NULL AND substr(path, 1, ?)=?", len(root) + 1, root + "/")) if root else Counter()
         return folders[root]

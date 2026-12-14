@@ -1038,5 +1038,8 @@
  "Detect Selected": "Auswahl erkennen",
  "On Approval Needed": "Wenn eine Freigabe nötig ist",
  "Select some issues first.": "Wähle zuerst Probleme aus.",
- "The reason can have up to 1000 characters.": "Der Grund darf bis zu 1000 Zeichen lang sein."
+ "The reason can have up to 1000 characters.": "Der Grund darf bis zu 1000 Zeichen lang sein.",
+ "Loading": "Wird geladen",
+ "Detect at Once": "Gleichzeitig erkennen",
+ "How many files Detect listens to next to each other. More is faster, but keeps the disks and the processor busier.": "Wie viele Dateien Erkennen gleichzeitig anhört. Mehr ist schneller, beschäftigt aber Festplatten und Prozessor stärker."
 }

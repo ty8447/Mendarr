@@ -2,7 +2,8 @@
 
 Sections from all over the file are judged one by one and then averaged, so that a song, a quiet scene or a few lines in
 another language don't decide the outcome."""
-import json, os, shutil, subprocess
+import json, os, shutil, subprocess, threading
+from concurrent.futures import ThreadPoolExecutor
 
 from . import media
 
@@ -11,6 +12,7 @@ SECTIONS, SECONDS = 10, 30
 BYTES = SECONDS * 16000 * 2
 SILENT = .5        # above this nobody is speaking
 WORTH_IT = .08     # languages below this share aren't mentioned
+_judging = threading.BoundedSemaphore(2)  # each uses several processor cores
 OTHER_NAMES = {"nn": "nor", "jw": "jav"}
 
 
@@ -43,7 +45,8 @@ def judge(sound):
     command = [os.path.join(HOME, "listen"), os.path.join(HOME, "model.bin"), os.path.join(HOME, "lib"), threads]
     if nice := shutil.which("nice"):
         command = [nice, "-n", "10", *command]  # fixing and playing go first
-    r = subprocess.run(command, input=sound, capture_output=True, timeout=600, env={"LD_LIBRARY_PATH": os.path.join(HOME, "lib")})
+    with _judging:
+        r = subprocess.run(command, input=sound, capture_output=True, timeout=600, env={"LD_LIBRARY_PATH": os.path.join(HOME, "lib")})
     if r.returncode:
         raise RuntimeError(r.stderr.decode("utf-8", "replace").strip()[-200:] or f"the listener stopped ({r.returncode})")
     return [json.loads(line) for line in r.stdout.splitlines()]
@@ -69,11 +72,10 @@ def listen(path, nth, duration, stopped=lambda: False):
     """Judge one audio track. Listens to more sections when the first ones leave doubt. -> see average(), or None if stopped"""
     sections = []
     for again in (False, True):
-        clips = []
-        for start in places(duration, again):
-            if stopped():
-                return None
-            clips.append(clip(path, nth, start))
+        with ThreadPoolExecutor(3) as pool:  # most of the time goes into waiting for the disk
+            clips = list(pool.map(lambda start: None if stopped() else clip(path, nth, start), places(duration, again)))
+        if stopped() or None in clips:
+            return None
         if sound := b"".join(clips):
             sections += judge(sound)
         result = average(sections)

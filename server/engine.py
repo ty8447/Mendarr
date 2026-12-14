@@ -1,5 +1,6 @@
 """Finds files, decides what needs fixing, and works through the queue one remux at a time."""
 import collections, glob, http.client, json, logging, os, queue, re, shutil, stat, subprocess, threading, time, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 from . import backup, categories, config, connections, db, hearing, logfiles, media, services
 from .issues import Repairs
@@ -90,7 +91,7 @@ class Engine:
         self.ran = {}                # task name: (started, seconds it took)
         self.reported = None         # health problems already notified about
         self.checks, self.to_check = {}, queue.Queue(maxsize=5000)  # media id: what a check of a broken file found
-        self.ears, self.to_hear, self.hearing = threading.Condition(), [], None  # files to listen to, and the one being heard
+        self.ears, self.to_hear, self.hearing = threading.Condition(), [], set()  # files to listen to, and the ones being heard
         self.heard_done, self.deaf_error = 0, None
         self.changed = set()         # fixed files that the other apps haven't been told about
         self.service_data, self.service_errors, self.service_due = {}, {}, 0
@@ -202,7 +203,21 @@ class Engine:
                 db.run("UPDATE media SET tracks=?, duration=?, unlabeled=? WHERE path=?", json.dumps(info["tracks"]), info["duration"], db.unlabeled(info["tracks"]), path)
             return db.value("SELECT id FROM media WHERE path=?", path)
 
-    def look(self, path, source="scan", force=False):
+    def read_ahead(self, path, known):
+        """Read a new or changed file before its turn in a scan. -> (what it was like, its tracks) or None. Changes nothing.
+        known: {path: (size, time)} of the files that were read before."""
+        if self.stop.is_set() or self.folders_changed.is_set():
+            return None
+        try:
+            st = os.stat(path)
+            if known.get(path) == (st.st_size, st.st_mtime) or not stat.S_ISREG(st.st_mode) or not config.allowed(path) \
+                    or time.time() - st.st_mtime < config.get("min_file_age_minutes") * 60:
+                return None
+            return (st.st_size, st.st_mtime_ns), media.probe(path)
+        except Exception:
+            return None  # look() finds out again, and says what is wrong
+
+    def look(self, path, source="scan", force=False, ahead=None):
         """Check one file if it is new, changed or due a retry, then queue a fix if it needs one."""
         try:
             path.encode()
@@ -237,7 +252,7 @@ class Engine:
             if row and row["status"] == "error" and not (changed or force or retry):
                 return  # unreadable file that already used up its retries
             try:
-                info = media.probe(path)
+                info = ahead[1] if ahead and ahead[0] == (st.st_size, st.st_mtime_ns) else media.probe(path)
             except Exception as e:
                 log.error("%s: %s", path, e)
                 self.record(path, st, None, str(e))
@@ -464,15 +479,18 @@ class Engine:
                     log.warning("no media files found in %s", root)
             paths = list(dict.fromkeys(paths))  # root folders may overlap
             self.scan["total"] = len(paths)
-            for p in paths:
-                if self.stop.is_set() or self.folders_changed.is_set():
-                    return  # a new scan starts right away
-                self.scan.update(path=p)
-                try:
-                    self.look(p)
-                except Exception:
-                    log.exception("could not process %s", p)
-                self.scan["done"] += 1
+            # Reading a new file is mostly waiting for its disk, so four are read at once. They are handled in order, as the queue shows.
+            known = {r["path"]: (r["size"], r["mtime"]) for r in db.rows("SELECT path, size, mtime FROM media")}
+            with ThreadPoolExecutor(4, "scan") as pool:
+                for p, ahead in zip(paths, pool.map(lambda p: self.read_ahead(p, known), paths)):
+                    if self.stop.is_set() or self.folders_changed.is_set():
+                        return  # a new scan starts right away
+                    self.scan.update(path=p)
+                    try:
+                        self.look(p, ahead=ahead)
+                    except Exception:
+                        log.exception("could not process %s", p)
+                    self.scan["done"] += 1
             if complete:
                 self._forget_missing(set(paths))
             counts = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM media GROUP BY status")}
@@ -794,15 +812,15 @@ class Engine:
         with self.ears:
             if not self.to_hear and not self.hearing:
                 self.heard_done, self.deaf_error = 0, None
-            waiting = {*self.to_hear, self.hearing}
+            waiting = {*self.to_hear, *self.hearing}
             new = [i for i in dict.fromkeys(media_ids) if i not in waiting][:5000 - len(self.to_hear)]
             self.to_hear += new
-            self.ears.notify()
+            self.ears.notify_all()
         return len(new)
 
     def stop_detecting(self):
         with self.ears:
-            self.to_hear, self.hearing = [], None
+            self.to_hear, self.hearing = [], set()
 
     def run_detect(self, media_id):
         """Listen to the tracks without a language, or to every track when no label in the file is in the ranking: one may be wrong."""
@@ -812,7 +830,7 @@ class Engine:
         for nth, t in enumerate(media.audio_of(json.loads(m["tracks"] or "[]"))):
             if t["lang"] != "und" and m["status"] != "no_preferred":
                 continue
-            found = hearing.listen(m["path"], nth, m["duration"], lambda: self.hearing != media_id)
+            found = hearing.listen(m["path"], nth, m["duration"], lambda: media_id not in self.hearing)
             if found is None:
                 return
             with db.transaction():
@@ -820,13 +838,14 @@ class Engine:
                     db.run("INSERT OR REPLACE INTO heard(media_id, nth, result, time) VALUES(?,?,?,?)", media_id, nth, json.dumps(found), time.time())
             log.debug("listened to %s, track %d: %s", m["path"], nth + 1, ", ".join(f"{o['lang']} {o['share']:.0%}" for o in found["options"]) or "no clear speech")
 
-    def _listener(self):
+    def _listener(self):  # several of these run next to each other
         with self.ears:
-            if not self.to_hear:
+            if not self.to_hear or len(self.hearing) >= config.get("detect_at_once"):
                 self.ears.wait(1)
-            if not self.to_hear:
+            if not self.to_hear or len(self.hearing) >= config.get("detect_at_once"):
                 return
-            self.hearing = now = self.to_hear.pop(0)
+            now = self.to_hear.pop(0)
+            self.hearing.add(now)
         try:
             self.run_detect(now)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
@@ -834,9 +853,10 @@ class Engine:
             log.warning("could not listen to a file: %s", e)
         finally:
             with self.ears:
-                if self.hearing == now:
-                    self.hearing = None
+                if now in self.hearing:
+                    self.hearing.discard(now)
                     self.heard_done += 1
+                self.ears.notify()
 
     def _posters(self):  # its own thread, so posters appear while a long scan is still running
         self.art_now.clear()
@@ -894,7 +914,7 @@ class Engine:
         self.recover()
         self.enforce_folders()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker, self._checker, self._listener, self._posters, self._housekeeping, self.repairs.loop):
+        for body in (self._scanner, self._intake, self._worker, self._checker, *[self._listener] * config.NUMBERS["detect_at_once"][1], self._posters, self._housekeeping, self.repairs.loop):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 

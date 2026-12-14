@@ -326,7 +326,7 @@ def with_heard(files):
 
 
 def detecting():
-    return dict(available=hearing.available(), file=engine.hearing, waiting=list(engine.to_hear), done=engine.heard_done, error=engine.deaf_error)
+    return dict(available=hearing.available(), files=list(engine.hearing), waiting=list(engine.to_hear), done=engine.heard_done, error=engine.deaf_error)
 
 
 def need_hearing():
