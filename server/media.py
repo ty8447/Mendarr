@@ -17,6 +17,8 @@ LANGUAGES = {
     "swe": ("Swedish", "sv"), "tam": ("Tamil", "ta"), "tel": ("Telugu", "te"), "tha": ("Thai", "th"),
     "tgl": ("Tagalog", "tl fil"), "tur": ("Turkish", "tr"), "ukr": ("Ukrainian", "uk"), "vie": ("Vietnamese", "vi"),
 }
+NO_LANGUAGE = "zxx"  # the standard code for a track nobody speaks in, such as an isolated score
+TAGS = {*LANGUAGES, NO_LANGUAGE}  # what can be written into a track
 ALIASES = {a: code for code, (name, other) in LANGUAGES.items() for a in (*other.split(), name.lower())}
 CODECS = {"aac": "AAC", "ac3": "AC-3", "eac3": "E-AC-3", "dts": "DTS", "truehd": "TrueHD", "flac": "FLAC", "opus": "Opus",
           "mp3": "MP3", "alac": "ALAC", "h264": "H.264", "hevc": "HEVC", "av1": "AV1", "mov_text": "Timed text"}
@@ -144,8 +146,8 @@ def plan(tracks, ranking, same="file", commentary_last=False, untagged=""):
     size = {"most": lambda t: -t["channels"], "fewest": lambda t: t["channels"] or 99}.get(same, lambda t: 0)
     best = [min((t for t in audio if lang(t) == l), key=lambda t: (t["commentary"], t["lang"] == "und", size(t)), default=None) for l in ranking]
     best = [t for t in best if t]
-    if not best:
-        return "no_preferred", None
+    if not best:  # with only music in it, there is no language to look for
+        return "ok" if all(t["lang"] == NO_LANGUAGE for t in audio) else "no_preferred", None
     front = [t for t in best if not t["commentary"]] or best  # commentary only leads when there is nothing else
     rest = [t for t in audio if not any(t is f for f in front)]
     if commentary_last:

@@ -30,13 +30,14 @@ that right after installing.
 - **Courses:** numbered lessons in numbered folders (`Course/2. Basics/1 Intro.mp4`) are one title with chapters.
 - **Per title:** different preferred languages (for example Japanese for one anime), or stop monitoring it.
 - **Per file:** pick which track plays first, correct a missing or wrong language tag, ignore the file, see its history.
-- **Wanted:** single files that need fixing, wait for a torrent, lack your language or have errors, with actions for many at once.
+- **Wanted:** single files that need fixing, wait for a torrent, lack your language or have errors, with actions for many at once. **Detect** under
+  Language Not Found listens to every track, so a wrong label is found too.
 - **Issues:** what people reported in Seerr, what is being done about it and what needs you.
 - **Unlabeled Audio** (under Wanted): tracks that Plex shows as Unknown, with a suggested language and the reason for it. Press
   **Listen** to hear a short clip. Nothing is written until you set it. If only the label changes, a few bytes in the file are
   edited and checked, which takes a moment; files shared with a torrent get their own copy instead.
   **Detect** lets Mendarr listen: it averages up to 20 parts of 30 seconds from all over the file, skips music and silence, and
-  lists the languages that score well, best first. Only clear results count as suggested. It runs on your own server with the
+  lists the languages that score well, best first. When nobody speaks, it suggests **No Language**, the label for music only. Only clear results count as suggested. It runs on your own server with the
   small [whisper.cpp](https://github.com/ggml-org/whisper.cpp) model in the image, so no sound is sent anywhere.
 - **Activity:** live progress, speed and time left for the current file, pause, cancel, and history. Drag files in the queue to
   change their order, or select some (Shift selects a range) and move them to the top or bottom.
@@ -65,7 +66,15 @@ follow their season, and an upgraded file keeps the choice you made. **Select Ti
 
 ### Reported issues
 Connect Seerr (or Jellyseerr or Overseerr) with Sonarr and Radarr, and open issues show up under **Issues**. Open one and choose
-**Find Another Copy** or **Fix Audio Order**, or turn on **Automatic Repair** to have new issues worked on without asking.
+**Find Another Copy** or **Fix Audio Order**, or choose in Settings > Issues what happens when one comes in: only list it, ask
+for approval, or repair it automatically.
+- **Approvals** (under Issues, with a number in the menu): **Approve** goes ahead with the repair. **Reject** closes the issue and
+  leaves the file alone; a reason is optional and is added to the issue in Seerr as a comment.
+- **Rules** decide per issue, like the rules of a mailbox: for example, ask for approval when a season or whole show is reported or
+  the files are larger than 50 GB, and repair the rest. They can look at the root folder, type, movie or show, title, who reported
+  it, the description, and the number and size of the files. The first rule that fits decides; drag to change their order, and
+  press **Try on Open Issues** to see what they would do. Something Mendarr doesn't know never fits a condition.
+- **Daily Limit** holds back automatic repairs after a number of them in 24 hours.
 - It searches for a release you didn't have yet, of at least the same quality, that replaces only what was reported.
 - The file you have is never deleted. It stays until the new one is imported, and only then is the issue closed.
 - An audio issue about a file whose tracks are just in the wrong order is solved without a download. While dry run is on, that waits for you.
@@ -99,7 +108,7 @@ In Unraid, edit the plex-audiofix container, change its name to `mendarr`, its r
 to the address below, and leave `/config` mapped to the folder it already has. Your account, settings, library and history stay. If other
 apps reach it by container name, change the name there too.
 
-Stop overseerr-redownload **before** turning on Automatic Repair, or both download a new copy. Its variables `ALLOWED_ISSUE_TYPES`,
+Stop overseerr-redownload **before** choosing Repair Automatically, or both download a new copy. Its variables `ALLOWED_ISSUE_TYPES`,
 `ALLOW_SERIES_SCOPE`, `AUTOCLOSE_ISSUES`, `POLL_MINUTES`, `RETRY_HOURS` and `MAX_ATTEMPTS` work here too, and `REPAIR_ISSUES=true` turns on
 Automatic Repair. In Seerr, replace its webhook address with the one from Settings > Connect > Seerr.
 

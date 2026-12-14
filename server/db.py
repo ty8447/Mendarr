@@ -106,6 +106,10 @@ def init(path):
             run("ALTER TABLE media ADD COLUMN unlabeled INTEGER NOT NULL DEFAULT 0")
             for m in rows("SELECT id, tracks FROM media WHERE tracks LIKE '%\"und\"%'"):
                 run("UPDATE media SET unlabeled=? WHERE id=?", unlabeled(json.loads(m["tracks"])), m["id"])
+    have = {r["name"] for r in rows("PRAGMA table_info(issues)")}
+    for column, kind in (("approved", "INTEGER NOT NULL DEFAULT 0"), ("auto_started", "REAL"), ("replied", "TEXT")):  # new in 3.5
+        if column not in have:
+            run(f"ALTER TABLE issues ADD COLUMN {column} {kind}")
     if "kind" not in {r["name"] for r in rows("PRAGMA table_info(categories)")}:  # new in 3.3
         run("ALTER TABLE categories ADD COLUMN kind TEXT")
     for place, kind in ((-2, "movie"), (-1, "show")):  # the tabs Movies and TV Shows; without folders they go by kind
