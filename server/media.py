@@ -58,6 +58,11 @@ def probe(path):
                         p.get("flag_commentary"), p.get("track_name"), t.get("codec"), p.get("audio_channels"))
                   for t in data.get("tracks", []) for p in [t.get("properties", {})]]
         duration = (data.get("container", {}).get("properties", {}).get("duration") or 0) / 1e9
+        if (data.get("container") or {}).get("type") != "Matroska" and tracks:
+            # Without its start, a file looks like whatever piece of sound mkvmerge recognizes first. A copy would keep only that.
+            if not any(t["type"] == "video" for t in tracks):
+                raise RuntimeError("the start of the file is missing or damaged, so players can't open it")
+            duration = duration or _duration(path)  # another kind of video with the wrong name
     else:
         kinds = {"video": "video", "audio": "audio", "subtitle": "subtitles"}
         data = json.loads(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_streams", "-show_format", "-of", "json", path]))
@@ -68,6 +73,13 @@ def probe(path):
     if not tracks:
         raise RuntimeError("no tracks found; the file may be damaged")
     return {"tracks": tracks, "duration": duration}
+
+
+def _duration(path):
+    try:
+        return float(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_entries", "format=duration", "-of", "csv=p=0", path]))
+    except (RuntimeError, ValueError):
+        return 0
 
 
 # kind: can a new copy help?
@@ -262,7 +274,12 @@ def relabel(path, info, languages):
     if path.lower().endswith(".mkv"):
         edit = lambda langs: run(["mkvpropedit", path, *[x for i, code in langs.items() for x in ("--edit", f"track:a{i + 1}", "--set", f"language={code}")]], ok=(0, 1))
         undo = lambda: edit({i: audio[i]["lang"] for i in nth})
-        edit(nth)
+        try:
+            edit(nth)
+        except RuntimeError:  # mkvpropedit only knows real Matroska files; an MP4 that is called .mkv needs a full copy
+            if probe(path) != info:
+                raise
+            return None
     else:
         with open(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)), "r+b", buffering=0) as f:
             places = _mp4_languages(f)

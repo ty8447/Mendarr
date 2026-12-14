@@ -1038,5 +1038,8 @@
  "Detect Selected": "Detectar selección",
  "On Approval Needed": "Al necesitar aprobación",
  "Select some issues first.": "Selecciona primero alguna incidencia.",
- "The reason can have up to 1000 characters.": "El motivo puede tener hasta 1000 caracteres."
+ "The reason can have up to 1000 characters.": "El motivo puede tener hasta 1000 caracteres.",
+ "Loading": "Cargando",
+ "Detect at Once": "Detectar a la vez",
+ "How many files Detect listens to next to each other. More is faster, but keeps the disks and the processor busier.": "Cuántos archivos escucha Detectar al mismo tiempo. Más es más rápido, pero ocupa más los discos y el procesador."
 }
