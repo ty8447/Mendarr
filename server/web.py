@@ -5,7 +5,7 @@ from urllib.parse import quote, urlsplit
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import auth, backup, config, connections, db, issues, labels, media, services
+from . import auth, backup, categories, config, connections, db, issues, labels, logfiles, media, services
 from .engine import NEXT, engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("mendarr")
@@ -30,11 +30,33 @@ def host_allowed(allowed):
     return not allowed or host in ("localhost", "127.0.0.1", "::1") or any(fnmatch.fnmatchcase(host, a) for a in allowed)
 
 
+class UrlBase:
+    """Answers under a path such as /mendarr as well, for reverse proxies that pass it on. The plain address keeps working."""
+    def __init__(self, wsgi):
+        self.wsgi = wsgi
+
+    def __call__(self, environ, start):
+        base, path = config.get("url_base"), environ.get("PATH_INFO", "")
+        if base and path == base:
+            start("302 Found", [("Location", base + "/"), ("Content-Length", "0")])
+            return [b""]
+        if base and path.startswith(base + "/"):
+            environ["SCRIPT_NAME"], environ["PATH_INFO"] = environ.get("SCRIPT_NAME", "") + base, path[len(base):]
+        return self.wsgi(environ, start)
+
+
+app.wsgi_app = UrlBase(app.wsgi_app)
+
+
 @app.before_request
 def guard():
     if not host_allowed(config.get("allowed_hosts")):
         abort(400, "This address isn't in Allowed Hosts.")
     g.ip, g.https = auth.client(request.environ)
+    networks = config.get("allowed_networks")
+    if networks and not config.within(g.ip, networks) and not (request.endpoint == "ping" and config.within(g.ip, ("127.0.0.0/8", "::1"))):  # the container's health check
+        log.warning("refused %s: it isn't in Allowed Networks", g.ip)
+        abort(403, "This device isn't in Allowed Networks.")
     g.token, g.user = request.cookies.get(auth.COOKIE), None
     if request.endpoint is None or request.endpoint in WEBHOOKS:
         return
@@ -122,7 +144,7 @@ def ping():
 def signed_in(user_id, username, remember):
     r = jsonify(user=username)
     r.set_cookie(auth.COOKIE, auth.start_session(user_id, remember, g.ip, request.headers.get("User-Agent", "")),
-                 max_age=auth.LONG if remember else None, httponly=True, samesite="Strict", secure=g.https, path="/")
+                 max_age=auth.lifetime(True) if remember else None, httponly=True, samesite="Strict", secure=g.https, path="/")
     return r
 
 
@@ -207,7 +229,10 @@ FILTERS = {
     "unmonitored": "(m.monitored=0 OR t.monitored=0)", "unlabeled": "m.unlabeled>0",
 }
 SORTS = {"name": "t.name COLLATE NOCASE {0}, t.year {0}", "year": "t.year {0}", "added": "t.added {0}, t.id {0}", "size": "size {0}", "files": "files {0}",
-         "attention": "errors {0}, todo {0}, untagged {0}"}
+         "attention": "errors {0}, todo {0}, untagged {0}", "monitored": "t.monitored {0}", "kind": "t.kind {0}", "path": "t.path COLLATE NOCASE {0}",
+         "original": "t.original IS NULL, CASE t.original " + " ".join(f"WHEN '{c}' THEN '{n[0]}'" for c, n in media.LANGUAGES.items()) + " ELSE t.original END {0}",
+         "requested": "t.requested_by IS NULL, t.requested_by COLLATE NOCASE {0}", "fixed": "MAX(m.fixed_at) IS NULL, MAX(m.fixed_at) {0}",
+         "changed": "MAX(m.mtime) {0}", "runtime": "SUM(m.duration) {0}", "bitrate": "SUM(m.size) / MAX(SUM(m.duration), 1) {0}", "unlabeled": "SUM(m.unlabeled) {0}"}
 JOB = "(SELECT state FROM jobs j WHERE j.media_id=m.id AND j.state IN ('queued','running')) job"
 
 
@@ -219,9 +244,8 @@ def titles():
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where.append("(t.name LIKE ? ESCAPE '\\' OR m.path LIKE ? ESCAPE '\\')")
         args += [like, like]
-    if (kind := request.args.get("kind")) in ("movie", "show"):
-        where.append("t.kind=?")
-        args.append(kind)
+    more, values = categories.condition(request.args.get("category", None, int), request.args.get("kind"))
+    where, args = where + more, args + values
     # How many titles and files each filter would show, for the same search.
     each = ", ".join(f"COUNT(DISTINCT CASE WHEN {f} THEN t.id END) t_{k}, COUNT(CASE WHEN {f} THEN 1 END) f_{k}" for k, f in {"all": "1", **FILTERS}.items())
     found = db.one(f"SELECT {each} FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where)}", *args)
@@ -241,13 +265,50 @@ def titles():
             first = r["name"][:1].upper()
             letters.setdefault(first if "A" <= first <= "Z" else "#", i)
     found = db.rows(
-        "SELECT t.id, t.name, t.year, t.kind, t.monitored, t.languages, t.art, t.requested_by, t.added, COUNT(*) files, SUM(m.size) size, "
+        "SELECT t.id, t.name, t.year, t.kind, t.path, t.monitored, t.languages, t.original, t.art, t.requested_by, t.added, COUNT(*) files, SUM(m.size) size, "
+        "SUM(m.duration) runtime, MAX(m.fixed_at) fixed, MAX(m.mtime) changed, SUM(m.unlabeled) unlabeled, "
         "SUM(m.status IN ('ok','single_audio','manual')) good, SUM(m.status IN ('needs_fix','hardlinked')) todo, "
         f"SUM(m.status='error') errors, SUM(m.status='no_preferred') untagged {sql} "
         f"ORDER BY {order}, t.name COLLATE NOCASE, t.id LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
     for t in found:
         t["languages"] = json.loads(t["languages"] or "null")
     return jsonify(items=found, total=total, page=page, pages=max(1, -(-total // size)), filters=filters, size=total_size or 0, letters=letters)
+
+
+@app.get("/api/categories")
+def list_categories():
+    return jsonify(categories.all())
+
+
+@app.get("/api/categories/folders")
+def category_folders():
+    return jsonify(categories.folders())
+
+
+@app.post("/api/categories")
+@app.put("/api/categories/<int:cid>")
+def save_category(cid=None):
+    if cid and not categories.get(cid):
+        abort(404, "That category no longer exists.")
+    try:
+        return jsonify(id=categories.save(body(), cid))
+    except ValueError as e:
+        abort(400, str(e))
+
+
+@app.delete("/api/categories/<int:cid>")
+def delete_category(cid):
+    db.run("DELETE FROM categories WHERE id=?", cid)
+    return jsonify(ok=True)
+
+
+@app.post("/api/categories/order")
+def order_categories():
+    ids = body().get("ids")
+    if not isinstance(ids, list) or len(ids) > 50 or not all(type(i) is int for i in ids):
+        abort(400, "Expected ids.")
+    categories.arrange(ids)
+    return jsonify(ok=True)
 
 
 def file_json(m):
@@ -662,6 +723,8 @@ def settings():
         item = dict(variable=var, differs=k in saved and var in os.environ and saved[k] != container)
         out[k] = {**item, "set": bool(value)} if k in config.SECRET else {**item, "value": value, "container": container}
     return jsonify(settings=out, api_key=config.api_key(), languages={k: v[0] for k, v in media.LANGUAGES.items()},
+                   ui_languages=config.UI_LANGUAGES, config_folder=config.config_dir(), you=g.ip,
+                   bind=dict(address=os.environ.get("BIND_ADDRESS", "0.0.0.0"), port=os.environ.get("WEBHOOK_PORT", "8787")),
                    original_known=bool(db.value("SELECT 1 FROM titles WHERE original IS NOT NULL")))
 
 
@@ -674,6 +737,15 @@ def save_settings():
     hosts = changes.get("allowed_hosts")
     if isinstance(hosts, list) and any(hosts) and all(isinstance(x, str) for x in hosts) and not host_allowed([x.strip().lower() for x in hosts]):
         return jsonify(error="Some settings need another look.", fields=dict(allowed_hosts="Add the address you are using right now as well, or you would lock yourself out.")), 400
+    if {"allowed_networks", "trusted_proxies"} & {*changes, *reset}:
+        try:
+            after = lambda k: config.validate(k, changes[k]) if k in changes else config.from_env(k) if k in reset else config.get(k)
+            networks, you = after("allowed_networks"), auth.client(request.environ, after("trusted_proxies"))[0]
+        except ValueError:
+            networks = None  # config.save says what is wrong
+        if networks and not config.within(you, networks):
+            return jsonify(error="Some settings need another look.", fields={k: f"Add your own address ({you}) to Allowed Networks as well, or you would lock yourself out."
+                                                                             for k in ("allowed_networks", "trusted_proxies") if k in {*changes, *reset}}), 400
     if errors := config.save(changes, reset):
         return jsonify(error="Some settings need another look.", fields=errors), 400
     log.info("settings changed: %s", ", ".join([*changes, *(f"{k} (back to container value)" for k in reset)]) or "nothing")
@@ -723,7 +795,7 @@ def connection_or_404(cid):
 
 @app.get("/api/connections")
 def list_connections():
-    types = {k: dict(label=label, fields={f: dict(label=l, secret=s, help=hint) for f, (l, s, hint) in fields.items()})
+    types = {k: dict(label=label, fields={name: f.json() for name, f in fields.items()})
              for k, (label, fields) in connections.TYPES.items()}
     return jsonify(items=[connections.public(c) for c in db.rows("SELECT * FROM connections ORDER BY name COLLATE NOCASE")],
                    types=types, events=connections.EVENTS)
@@ -904,7 +976,8 @@ def updates():
 
 @app.post("/api/updates/check")
 def check_updates():
-    engine.look_for_update()
+    if problem := engine.look_for_update():
+        abort(502, f"Could not reach GitHub: {problem}.")
     return jsonify(newer=engine.newer)
 
 
@@ -919,7 +992,7 @@ def system():
             pass
     about = {"Version": config.VERSION, "Uptime": int(time.time() - engine.started), "Python": platform.python_version(), "SQLite": sqlite3.sqlite_version,
              "mkvmerge": tool_version("mkvmerge", "--version"), "FFmpeg": tool_version("ffmpeg", "-version").partition(" Copyright")[0],
-             "Runs As": f"{os.geteuid()}:{os.getegid()}" if hasattr(os, "geteuid") else "", "Database": db._path, "Database Size": os.path.getsize(db._path)}
+             "Runs As": f"{os.geteuid()}:{os.getegid()}" if hasattr(os, "geteuid") else "", "Config Folder": config.config_dir(), "Time Zone": time.strftime("%Z"), "Database": db._path, "Database Size": os.path.getsize(db._path)}
     return jsonify(version=config.VERSION, health=health(), disks=disks, scan=engine.scan, about=about)
 
 
@@ -932,6 +1005,23 @@ def clear_logs():
 @app.get("/api/logs")
 def logs():
     return jsonify(list(log_buffer.lines)[-500:][::-1])
+
+
+@app.get("/api/logfiles")
+def log_files():
+    return jsonify(items=logfiles.listing(), folder=logfiles.folder(), level=config.get("log_level"))
+
+
+@app.get("/api/logfiles/<name>")
+def download_log(name):
+    return send_file(logfiles.path_of(name) or abort(404, "That log file no longer exists."), mimetype="text/plain", as_attachment=True, download_name=name, max_age=0)
+
+
+@app.delete("/api/logfiles")
+def clear_log_files():
+    logfiles.clear()
+    log.info("log files deleted by %r", g.user["username"])
+    return jsonify(ok=True)
 
 
 # ---- reported issues ----

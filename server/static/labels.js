@@ -30,43 +30,43 @@ async function unlabeledView(p) {
   }) }, "Set Language");
   const update = () => {
     const n = picks.size, boxes = rows.querySelectorAll(".pick").length;
-    count.textContent = n ? `${plural(files(), "file")} selected` : "Select files to set their language.";
+    count.textContent = n ? L`${plural(files(), "file")} selected` : tr("Select files to set their language.");
     count.classList.toggle("dim", !n);
     many.hidden = set.hidden = !n;
     all.checked = n > 0 && n >= boxes;
     all.indeterminate = n > 0 && !all.checked;
   };
   const write = async (n, run) => {
-    if (!await confirmDialog(`Set Language of ${plural(n, "File")}`, `The language is written into each file. Usually only a few bytes change, so it takes a moment per file. Files whose audio is also in the wrong order, and files shared with a torrent, get a new copy instead, which takes longer.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Set Language")) return;
+    if (!await confirmDialog(L`Set Language of ${plural(n, "File")}`, L`The language is written into each file. Usually only a few bytes change, so it takes a moment per file. Files whose audio is also in the wrong order, and files shared with a torrent, get a new copy instead, which takes longer.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Set Language")) return;
     const done = await run();
     picks.clear();
-    toast(`${plural(done, "file")} queued`, "info");
+    toast(L`${plural(done, "file")} queued`, "info");
     await poll();
     render(true);
   };
   const row = (g) => {
-    const box = h("input", { type: "checkbox", class: "pick", checked: picks.has(g.id), "aria-label": `Select ${g.title}`, onchange: () => { if (box.checked) picks.set(g.id, g); else picks.delete(g.id); tr.classList.toggle("picked", box.checked); update(); } });
+    const box = h("input", { type: "checkbox", class: "pick", checked: picks.has(g.id), "aria-label": L`Select ${g.title}`, onchange: () => { if (box.checked) picks.set(g.id, g); else picks.delete(g.id); tr.classList.toggle("picked", box.checked); update(); } });
     const choose = (i, v) => { const next = [...chosen(g)]; next[i] = v; given.set(g.id, next); if (v && !box.checked) box.click(); };
-    const selects = g.tracks.map((t, i) => languagePick(chosen(g)[i], `Language of ${trackText(t)} in ${g.title}`, (v) => choose(i, v)));
+    const selects = g.tracks.map((t, i) => languagePick(chosen(g)[i], L`Language of ${trackText(t)} in ${g.title}`, (v) => choose(i, v)));
     const tr = h("tr", { class: picks.has(g.id) ? "picked" : "" }, h("td", { class: "markcell" }, box),
       h("td", { class: "issue-art" }, poster({ id: g.title_id, name: "", art: g.art })),
-      h("td", {}, h("a", { class: "name", href: `#/title/${g.title_id}` }, g.title), " ", h("span", { class: "dim num" }, g.year || ""), h("div", { class: "help num" }, plural(g.ids.length, "file"))),
+      h("td", {}, h("a", { class: "name", href: `#/title/${g.title_id}` }, txt(g.title)), " ", h("span", { class: "dim num" }, g.year || ""), h("div", { class: "help num" }, plural(g.ids.length, "file"))),
       h("td", {}, h("div", { class: "stack" }, g.tracks.map((t, i) => h("div", { class: "row tight" }, selects[i], h("span", { class: "dim" }, trackText(t)))))),
       h("td", {}, h("span", { class: "st " + { likely: "good", guess: "todo", none: "wait" }[g.level] }, { likely: "Suggested", guess: "Check first", none: "No suggestion" }[g.level]), h("div", { class: "help" }, g.why || "Listen to it, then choose the language")),
-      h("td", { class: "right" }, h("button", { class: "btn", "aria-label": `Listen to ${g.title}`, onclick: () => listenDialog({ title: g.title, ids: g.ids, tracks: g.tracks, languages: chosen(g), choose: (i, v) => { selects[i].value = v; choose(i, v); } }) }, icon("play"), "Listen")));
+      h("td", { class: "right" }, h("button", { class: "btn", "aria-label": L`Listen to ${g.title}`, onclick: () => listenDialog({ title: g.title, ids: g.ids, tracks: g.tracks, languages: chosen(g), choose: (i, v) => { selects[i].value = v; choose(i, v); } }) }, icon("play"), "Listen")));
     return tr;
   };
   const nothing = p.filter ? "Nothing here" : "Every audio track says which language it is";
   const result = {
     labels: true, live: () => !rows.contains(document.activeElement) || document.activeElement.type === "checkbox", title: "Unlabeled Audio", tools: [
-      c.likely > 0 && tool("tag", `Set ${c.likely.toLocaleString()} Suggested`, () => write(c.likely, async () => (await api("unlabeled/apply", "POST", {})).count)),
+      c.likely > 0 && tool("tag", L`Set ${c.likely.toLocaleString(locale)} Suggested`, () => write(c.likely, async () => (await api("unlabeled/apply", "POST", {})).count)),
       tool("scan", "Refresh", () => render(true))],
     nodes: [
       h("p", { class: "dim" }, "Plex shows these tracks as Unknown, and can't choose them by language. Nothing is written until you set it."),
-      h("div", { class: "filters" }, LABEL_FILTERS.map(([k, l, n]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => { location.hash = url("wanted/unlabeled", { filter: k }); } }, l, h("span", { class: "num" }, ` ${c[n].toLocaleString()}`)))),
+      h("div", { class: "filters" }, LABEL_FILTERS.map(([k, l, n]) => h("button", { "aria-pressed": String((p.filter || "") === k), onclick: () => { location.hash = url("wanted/unlabeled", { filter: k }); } }, l, h("span", { class: "num" }, ` ${c[n].toLocaleString(locale)}`)))),
       ...(r.items.length ? [h("div", { class: "pickbar steady" }, count, many, set),
         h("div", { class: "scroll" }, h("table", { class: "dense" }, h("thead", {}, h("tr", {}, h("th", { class: "markcell" }, all), ["", "Title", "Language", "Why", ""].map((x) => h("th", {}, x)))), rows)),
-        endless(r, { path: "unlabeled", params: p, box: rows, draw: row, end: (x) => `${plural(x.files, "file")} in ${plural(x.total, "row")}` })]
+        endless(r, { path: "unlabeled", params: p, box: rows, draw: row, end: (x) => L`${plural(x.files, "file")} in ${plural(x.total, "row")}` })]
         : [h("div", { class: "empty" }, h("h2", {}, nothing))])],
   };
   update();
@@ -77,19 +77,19 @@ async function unlabeledView(p) {
 function listenDialog({ title, ids, tracks, languages: given = [], choose }) {
   let file = 0, track = 0, part = 0;
   const player = h("audio", { controls: true, autoplay: true, class: "player" }), note = h("p", { class: "dim", role: "status" });
-  const tabs = tracks.length > 1 && h("div", { class: "filters" }, tracks.map((t, i) => h("button", { onclick: () => { track = i; part = 0; load(); } }, `Track ${t.nth + 1}: ${trackText(t)}`)));
+  const tabs = tracks.length > 1 && h("div", { class: "filters" }, tracks.map((t, i) => h("button", { onclick: () => { track = i; part = 0; load(); } }, L`Track ${t.nth + 1}: ${trackText(t)}`)));
   const load = () => {
-    note.textContent = "Getting a clip";
+    note.textContent = tr("Getting a clip");
     if (tabs) [...tabs.children].forEach((b, i) => b.setAttribute("aria-pressed", String(i === track)));
     player.src = `api/files/${ids[file]}/listen?track=${tracks[track].nth}&part=${LISTEN_PARTS[part]}`;
   };
-  player.addEventListener("loadeddata", () => { note.textContent = `20 seconds from ${Math.round(LISTEN_PARTS[part] * 100)}% into the file${ids.length > 1 ? `, file ${file + 1} of ${ids.length}` : ""}. Nobody talking? Try another part.`; });
-  player.addEventListener("error", () => { if (player.getAttribute("src")) note.textContent = "This part can't be played. Try another one."; });
+  player.addEventListener("loadeddata", () => { note.textContent = L`20 seconds from ${Math.round(LISTEN_PARTS[part] * 100)}% into the file${ids.length > 1 ? L`, file ${file + 1} of ${ids.length}` : ""}. Nobody talking? Try another part.`; });
+  player.addEventListener("error", () => { if (player.getAttribute("src")) note.textContent = tr("This part can't be played. Try another one."); });
   const d = modal(title, [tabs, player, note,
     h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { part = (part + 1) % LISTEN_PARTS.length; load(); } }, "Another Part"),
       ids.length > 1 && h("button", { class: "btn", onclick: () => { file = (file + 1) % ids.length; part = 0; load(); } }, "Another File")),
-    choose && tracks.map((t, i) => h("div", { class: "field" }, h("label", {}, tracks.length > 1 ? `Track ${t.nth + 1}` : "Language"), languagePick(given[i], `Language of track ${t.nth + 1}`, (v) => choose(i, v)))),
-    choose && ids.length > 1 && h("p", { class: "dim" }, `This applies to all ${ids.length} files in this row.`)],
+    choose && tracks.map((t, i) => h("div", { class: "field" }, h("label", {}, tracks.length > 1 ? L`Track ${t.nth + 1}` : "Language"), languagePick(given[i], L`Language of track ${t.nth + 1}`, (v) => choose(i, v)))),
+    choose && ids.length > 1 && h("p", { class: "dim" }, L`This applies to all ${ids.length} files in this row.`)],
   [h("button", { class: "btn primary", onclick: () => d.close() }, "Done")]);
   d.addEventListener("close", () => { player.removeAttribute("src"); player.load(); });
   load();

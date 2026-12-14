@@ -6,6 +6,7 @@ Usage:
   mendarr.py --once           one scan (and fixes, unless dry run), then exit
   mendarr.py probe FILE...    show audio/track order of files (proof step)
   mendarr.py fix FILE...      fix specific files now (ignores dry run)
+  mendarr.py reset-access     answer every device and address again (clears Allowed Networks, Allowed Hosts and Trusted Proxies)
   mendarr.py reset-password   set a new web UI password and sign everyone out
 """
 import getpass, logging, os, signal, sys, time
@@ -69,10 +70,15 @@ def main():
         sys.exit(failed)
     if args == ["reset-password"]:
         return reset_password()
+    if args == ["reset-access"]:
+        config.save({"allowed_networks": [], "allowed_hosts": [], "trusted_proxies": []})
+        return print("Every device and address is answered again. Sign-in is still needed.")
     if args and args != ["--once"]:
         sys.exit(__doc__)
 
+    from server import logfiles
     from server.engine import engine, log_buffer
+    logfiles.start()
     log.addHandler(log_buffer)
     log.setLevel(config.get("log_level").upper() if config.get("log_level") in config.CHOICES["log_level"] else "INFO")
     connections.import_notify_url()
@@ -100,7 +106,7 @@ def main():
         from waitress import serve
         from server.web import app
         log.info("web UI on port %s", port)
-        # Forwarded headers are checked against TRUSTED_PROXIES in server/auth.py
+        # Forwarded headers are checked against the trusted proxies in server/auth.py
         serve(app, host=os.environ.get("BIND_ADDRESS", "0.0.0.0"), port=port, threads=8, ident=None,
               max_request_body_size=4 * 1024 * 1024, clear_untrusted_proxy_headers=False)
     finally:

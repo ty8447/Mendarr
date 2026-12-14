@@ -387,8 +387,8 @@ class Security(Case):
     def test_forwarded_address_needs_trusted_proxy(self):
         env = {"REMOTE_ADDR": "10.0.0.9", "HTTP_X_FORWARDED_FOR": "6.6.6.6, 1.2.3.4", "HTTP_X_FORWARDED_PROTO": "https", "wsgi.url_scheme": "http"}
         self.assertEqual(auth.client(env), ("10.0.0.9", False))
-        with mock.patch.object(auth, "TRUSTED", [auth.ipaddress.ip_network("10.0.0.0/24")]):
-            self.assertEqual(auth.client(env), ("1.2.3.4", True))
+        self.assertEqual(config.save({"trusted_proxies": ["10.0.0.0/24"]}), {})
+        self.assertEqual(auth.client(env), ("1.2.3.4", True))
 
     def test_password_change_signs_out_others(self):
         a, b = self.client(), self.client()
@@ -1100,9 +1100,11 @@ class Updates(Case):
         c = self.client()
         r = c.get("/api/updates").json
         self.assertEqual((r["changes"][0]["version"], r["newer"]), (config.VERSION, None))
-        for answer, expected in ((b'[{"version": "99.0.0"}]', "99.0.0"), (b'[{"version": "1.0.0"}]', None), (b"<html>", None)):
+        for answer, expected in ((b'[{"version": "99.0.0"}]', "99.0.0"), (b'[{"version": "1.0.0"}]', None)):
             with mock.patch.object(connections, "http", return_value=answer):
                 self.assertEqual(c.post("/api/updates/check").json["newer"], expected)
+        with mock.patch.object(connections, "http", return_value=b"<html>"):
+            self.assertEqual(c.post("/api/updates/check").status_code, 502)  # says so instead of "nothing newer"
         self.assertEqual(c.get("/api/system").json["about"]["Version"], config.VERSION)
 
 
