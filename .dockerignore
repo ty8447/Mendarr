@@ -3,4 +3,5 @@
 !entrypoint.sh
 !requirements.txt
 !server
+!listen
 **/__pycache__
