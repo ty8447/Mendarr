@@ -1,11 +1,11 @@
 """Web UI, JSON API and the webhooks."""
-import fnmatch, functools, hmac, json, logging, os, platform, re, shutil, sqlite3, subprocess, threading, time, urllib.error, zlib
+import fnmatch, functools, hmac, ipaddress, json, logging, os, platform, re, shutil, sqlite3, subprocess, threading, time, urllib.error, zlib
 from urllib.parse import quote, urlsplit
 
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import approvals, auth, backup, categories, config, connections, db, hearing, issues, labels, logfiles, media, services
+from . import approvals, auth, backup, categories, config, connections, db, hearing, issues, labels, logfiles, media, sandbox, services
 from .engine import NEXT, engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("mendarr")
@@ -16,6 +16,8 @@ app.json.sort_keys = False
 
 PUBLIC = {"index", "static_file", "ping", "session", "setup", "login"}
 WEBHOOKS = {"webhook", "legacy_webhook", "seerr_webhook"}  # check the API key themselves
+PROTECTED = {"media_dirs", "backup_folder", "allowed_networks", "allowed_hosts", "trusted_proxies", "certificate_validation", "webhook_require_key",
+             "proxy_enabled", "proxy_host", "proxy_port", "proxy_ignored", "login_attempts", "session_hours", "session_days"}  # need the password
 KEY_ALLOWED = {"summary"}  # reachable with the API key instead of a login (dashboards such as Homepage)
 CSP = ("default-src 'none'; media-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
@@ -28,6 +30,37 @@ def host_allowed(allowed):
     except ValueError:
         return False
     return not allowed or host in ("localhost", "127.0.0.1", "::1") or any(fnmatch.fnmatchcase(host, a) for a in allowed)
+
+
+def at_home():
+    """Is this someone on the local network who entered a local address? Other web sites can lead a browser to a local address,
+    but only under a name of their own."""
+    try:
+        host = (urlsplit("//" + request.host).hostname or "").rstrip(".")
+        local = lambda ip: not (getattr(ip, "ipv4_mapped", None) or ip).is_global
+        if not local(ipaddress.ip_address(g.ip.split("%")[0])):
+            return False
+    except ValueError:
+        return False
+    try:
+        return local(ipaddress.ip_address(host))
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".home.arpa", ".internal", ".localhost")) or host in config.get("allowed_hosts")
+
+
+class ConfirmFirst(HTTPException):
+    code, description = 403, "Enter your password to continue."
+
+
+def need_password():
+    """For what a stolen session must not be able to do: the password was typed in the last few minutes."""
+    if not g.user["confirmed"]:
+        raise ConfirmFirst()
+
+
+def alert(message):
+    """Tell the user through their notifications, without making the request wait."""
+    threading.Thread(target=connections.notify, args=("security", message), daemon=True).start()
 
 
 class UrlBase:
@@ -60,6 +93,8 @@ def guard():
     g.token, g.user = request.cookies.get(auth.COOKIE), None
     if request.endpoint is None or request.endpoint in WEBHOOKS:
         return
+    if request.path.startswith("/api/") and request.headers.get("Sec-Fetch-Site") == "cross-site":
+        abort(403, "Other web sites can't use Mendarr.")
     # Browsers can't send this header cross-site without permission, so other pages can't act as the signed-in user.
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("X-Requested-With") != "mendarr":
         abort(403, "Missing X-Requested-With header.")
@@ -79,7 +114,7 @@ def harden(r):
 
 @app.errorhandler(HTTPException)
 def http_error(e):
-    return jsonify(error=e.description), e.code
+    return jsonify(error=e.description, **({"confirm": True} if isinstance(e, ConfirmFirst) else {})), e.code
 
 
 @app.errorhandler(Exception)
@@ -157,6 +192,9 @@ def session():
 @app.post("/api/setup")
 def setup():
     data = body()
+    if auth.setup_needed() and not at_home():
+        log.warning("refused to create the account for %s: not from the local network", g.ip)
+        abort(403, "The account can only be created from your own network, at an address such as http://192.168.1.10:8787.")
     username, password = text(data, "username").strip(), text(data, "password")
     if problem := auth.problem_with(username, password):
         abort(400, problem)
@@ -164,6 +202,7 @@ def setup():
     if not user_id:
         abort(409, "An account already exists. Sign in instead.")
     log.info("created account %r from %s", username, g.ip)
+    auth.new_place(g.ip)
     return signed_in(user_id, username, False)
 
 
@@ -172,6 +211,8 @@ def login():
     data = body()
     username, password = text(data, "username").strip(), text(data, "password")
     if wait := auth.throttle.attempt(g.ip):
+        if auth.throttle.tell():
+            alert(f"Someone at {g.ip} keeps trying to sign in with a wrong password. That address has to wait longer each time.")
         r = jsonify(error=f"Too many attempts. Try again in {wait} seconds.")
         r.status_code, r.headers["Retry-After"] = 429, str(wait)
         return r
@@ -181,6 +222,8 @@ def login():
         abort(401, "That username and password don't match.")
     auth.throttle.clear(g.ip)
     log.info("%r signed in from %s", user["username"], g.ip)
+    if auth.new_place(g.ip):
+        alert(f"New sign-in from {g.ip}. If this wasn't you, change your password in Settings > General: that signs everyone else out.")
     return signed_in(user["id"], user["username"], data.get("remember") is True)
 
 
@@ -190,6 +233,25 @@ def logout():
     r = jsonify(ok=True)
     r.delete_cookie(auth.COOKIE, path="/")
     return r
+
+
+@app.post("/api/confirm")
+def confirm():
+    """Type the password again, for changes that need it."""
+    if wait := auth.throttle.attempt(g.ip):
+        abort(429, f"Too many attempts. Try again in {wait} seconds.")
+    if not auth.verify(g.user["username"], text(body(), "password")):
+        log.warning("wrong password from %s to confirm a change", g.ip)
+        abort(400, "Your current password is wrong.")
+    auth.throttle.clear(g.ip)
+    auth.confirm(g.token)
+    return jsonify(ok=True)
+
+
+@app.get("/api/confirm")
+def confirmed():
+    need_password()
+    return jsonify(ok=True)
 
 
 @app.post("/api/account")
@@ -202,12 +264,13 @@ def change_account():
         abort(400, "Your current password is wrong.")
     auth.throttle.clear(g.ip)
     username, new = text(data, "username").strip() or g.user["username"], text(data, "new")
-    if problem := auth.problem_with(username, new or "x" * auth.MIN_PASSWORD):
+    if problem := (auth.problem_with(username, new) if new else auth.problem_with_name(username)):
         abort(400, problem)
     db.run("UPDATE users SET username=? WHERE id=?", username, g.user["id"])
     if new:
         auth.set_password(g.user["id"], new, g.token)
     log.info("sign-in details changed from %s", g.ip)
+    alert(f"The username or password was changed from {g.ip}.")
     return jsonify(user=username)
 
 
@@ -246,13 +309,22 @@ def titles():
         args += [like, like]
     more, values = categories.condition(request.args.get("category", None, int), request.args.get("kind"))
     where, args = where + more, args + values
+    chosen = FILTERS.get(request.args.get("filter", ""))
+    audio = {}  # how many titles have a file with each language
+    if page == 1:
+        for r in db.rows(f"SELECT DISTINCT t.id, m.audio FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where + [chosen or '1'])}", *args):
+            for lang in r["audio"].split():
+                audio.setdefault(lang, set()).add(r["id"])
+    if wanted := request.args.get("audio", "").split(",")[:200] if request.args.get("audio") else []:
+        where.append(f"({' OR '.join(['instr(m.audio, ?)'] * len(wanted))})")
+        args += [f" {lang} " for lang in wanted]
     # How many titles and files each filter would show, for the same search.
     each = ", ".join(f"COUNT(DISTINCT CASE WHEN {f} THEN t.id END) t_{k}, COUNT(CASE WHEN {f} THEN 1 END) f_{k}" for k, f in {"all": "1", **FILTERS}.items())
     found = db.one(f"SELECT {each} FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where)}", *args)
     total_size = db.value(f"SELECT SUM(m.size) FROM titles t JOIN media m ON m.title_id=t.id WHERE {' AND '.join(where)}", *args)
     filters = {k: dict(titles=found[f"t_{k}"], files=found[f"f_{k}"]) for k in ("all", *FILTERS)}
-    if f := FILTERS.get(request.args.get("filter", "")):
-        where.append(f)
+    if chosen:
+        where.append(chosen)
     sql = (f"FROM titles t JOIN media m ON m.title_id=t.id WHERE t.id IN (SELECT t.id FROM titles t JOIN media m ON m.title_id=t.id "
            f"WHERE {' AND '.join(where)}) GROUP BY t.id")
     total = db.value(f"SELECT COUNT(*) FROM (SELECT t.id {sql})", *args)
@@ -272,7 +344,8 @@ def titles():
         f"ORDER BY {order}, t.name COLLATE NOCASE, t.id LIMIT ? OFFSET ?", *args, size, (page - 1) * size)
     for t in found:
         t["languages"] = json.loads(t["languages"] or "null")
-    return jsonify(items=found, total=total, page=page, pages=max(1, -(-total // size)), filters=filters, size=total_size or 0, letters=letters)
+    return jsonify(items=found, total=total, page=page, pages=max(1, -(-total // size)), filters=filters, size=total_size or 0, letters=letters,
+                   audio={lang: len(ids) for lang, ids in audio.items()})
 
 
 @app.get("/api/categories")
@@ -788,6 +861,8 @@ def save_settings():
     changes, reset = data.get("changes", {}), data.get("reset", [])
     if not isinstance(changes, dict) or not isinstance(reset, list) or not all(isinstance(k, str) for k in reset):
         abort(400, "Expected changes and reset.")
+    if any(k in reset or (k in changes and changes[k] != config.get(k)) for k in PROTECTED):
+        need_password()
     hosts = changes.get("allowed_hosts")
     if isinstance(hosts, list) and any(hosts) and all(isinstance(x, str) for x in hosts) and not host_allowed([x.strip().lower() for x in hosts]):
         return jsonify(error="Some settings need another look.", fields=dict(allowed_hosts="Add the address you are using right now as well, or you would lock yourself out.")), 400
@@ -858,8 +933,8 @@ def list_connections():
 @app.post("/api/connections")
 @app.put("/api/connections/<int:cid>")
 def save_connection(cid=None):
-    if cid:
-        connection_or_404(cid)
+    if cid and "security" in json.loads(connection_or_404(cid)["events"]):
+        need_password()  # or someone could silence the warnings about themselves
     try:
         connections.save(body(), cid)
     except ValueError as e:
@@ -869,7 +944,8 @@ def save_connection(cid=None):
 
 @app.delete("/api/connections/<int:cid>")
 def delete_connection(cid):
-    connection_or_404(cid)
+    if "security" in json.loads(connection_or_404(cid)["events"]):
+        need_password()
     db.run("DELETE FROM connections WHERE id=?", cid)
     return jsonify(ok=True)
 
@@ -964,6 +1040,7 @@ def root_folders():
 @app.get("/api/folders")
 def folders():
     """Folder names only, for the folder picker. The container's own folders are left out."""
+    need_password()
     path = os.path.normpath(request.args.get("path") or "/")
     if not os.path.isabs(path):
         abort(400, "Enter a full path starting with /.")
@@ -979,7 +1056,9 @@ def folders():
 
 @app.post("/api/apikey")
 def rotate_key():
+    need_password()
     log.info("API key replaced")
+    alert(f"The API key was replaced from {g.ip}.")
     return jsonify(api_key=config.api_key(rotate=True))
 
 
@@ -1005,11 +1084,16 @@ def backups():
 
 @app.get("/api/backups/<name>")
 def download_backup(name):
+    need_password()
+    if not request.headers.get("Range"):
+        log.info("backup %s downloaded by %r from %s", name[:100], g.user["username"], g.ip)
+        alert(f"A backup was downloaded from {g.ip}. It holds your keys.")
     return send_file(backup.path_of(name) or abort(404, "That backup no longer exists."), as_attachment=True, download_name=name, max_age=0)
 
 
 @app.delete("/api/backups/<name>")
 def delete_backup(name):
+    need_password()
     os.remove(backup.path_of(name) or abort(404, "That backup no longer exists."))
     return jsonify(ok=True)
 
@@ -1017,7 +1101,7 @@ def delete_backup(name):
 @functools.lru_cache
 def tool_version(*cmd):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.splitlines()[0][:80]
+        return sandbox.run(cmd, text=True, timeout=10).stdout.splitlines()[0][:80]
     except (OSError, IndexError, subprocess.SubprocessError):
         return "not installed"
 
@@ -1046,7 +1130,7 @@ def system():
             pass
     about = {"Version": config.VERSION, "Uptime": int(time.time() - engine.started), "Python": platform.python_version(), "SQLite": sqlite3.sqlite_version,
              "mkvmerge": tool_version("mkvmerge", "--version"), "FFmpeg": tool_version("ffmpeg", "-version").partition(" Copyright")[0],
-             "Runs As": f"{os.geteuid()}:{os.getegid()}" if hasattr(os, "geteuid") else "", "Config Folder": config.config_dir(), "Time Zone": time.strftime("%Z"), "Database": db._path, "Database Size": os.path.getsize(db._path)}
+             "Runs As": f"{os.geteuid()}:{os.getegid()}" if hasattr(os, "geteuid") else "", "Media Tools Isolated": sandbox.state(), "Config Folder": config.config_dir(), "Time Zone": time.strftime("%Z"), "Database": db._path, "Database Size": os.path.getsize(db._path)}
     return jsonify(version=config.VERSION, health=health(), disks=disks, scan=engine.scan, about=about)
 
 

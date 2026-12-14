@@ -15,7 +15,7 @@ FROM python:3.12-alpine
 RUN apk add --no-cache ffmpeg mkvtoolnix tzdata su-exec libstdc++
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY mendarr.py entrypoint.sh ./
 COPY server ./server
 COPY --from=listen /opt/listen /opt/listen

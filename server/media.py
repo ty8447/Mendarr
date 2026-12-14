@@ -1,6 +1,8 @@
 """Everything that touches a media file: reading tracks, deciding the order, and the lossless remux."""
 import io, json, os, re, shutil, subprocess, tempfile, time, wave
 
+from . import sandbox
+
 TMP = ".audiofix-"  # from the old name, so that leftovers of earlier versions are still recognized
 
 # ISO 639-2/B code: (name, other spellings that mean the same language)
@@ -38,8 +40,8 @@ def norm(lang):
 SAFE_INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpegts,mpeg,asf,flv,ogg"]
 
 
-def run(cmd, ok=(0,)):
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+def run(cmd, ok=(0,), read=(), write=()):
+    r = sandbox.run(cmd, read, write, text=True, encoding="utf-8", errors="replace", timeout=300)
     if r.returncode not in ok:
         raise RuntimeError(f"{cmd[0]} failed: {(r.stderr or r.stdout).strip()[-300:]}")
     return r.stdout
@@ -53,7 +55,7 @@ def track(id, type, lang, default, commentary, title="", codec="", channels=0):
 def probe(path):
     """-> {"tracks": [...], "duration": seconds}"""
     if path.lower().endswith(".mkv"):
-        data = json.loads(run(["mkvmerge", "-J", path], ok=(0, 1)))
+        data = json.loads(run(["mkvmerge", "-J", path], ok=(0, 1), read=[path]))
         tracks = [track(t["id"], t["type"], p.get("language_ietf") or p.get("language"), p.get("default_track"),
                         p.get("flag_commentary"), p.get("track_name"), t.get("codec"), p.get("audio_channels"))
                   for t in data.get("tracks", []) for p in [t.get("properties", {})]]
@@ -65,7 +67,7 @@ def probe(path):
             duration = duration or _duration(path)  # another kind of video with the wrong name
     else:
         kinds = {"video": "video", "audio": "audio", "subtitle": "subtitles"}
-        data = json.loads(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_streams", "-show_format", "-of", "json", path]))
+        data = json.loads(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_streams", "-show_format", "-of", "json", path], read=[path]))
         tracks = [track(s["index"], kinds.get(s.get("codec_type"), "other"), g.get("language"), d.get("default"),
                         d.get("comment"), g.get("title"), CODECS.get(s.get("codec_name"), s.get("codec_name")), s.get("channels"))
                   for s in data.get("streams", []) for g, d in [(s.get("tags", {}), s.get("disposition", {}))]]
@@ -77,7 +79,7 @@ def probe(path):
 
 def _duration(path):
     try:
-        return float(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_entries", "format=duration", "-of", "csv=p=0", path]))
+        return float(run(["ffprobe", "-v", "error", *SAFE_INPUT, "-show_entries", "format=duration", "-of", "csv=p=0", path], read=[path]))
     except (RuntimeError, ValueError):
         return 0
 
@@ -116,8 +118,8 @@ def check(path, root, deep=False, cancelled=lambda: False):
         return "damaged", f"The file can be opened, but it isn't a working video: {e}"
     if deep:
         with tempfile.TemporaryFile() as out:
-            proc = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", *SAFE_INPUT, "-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "null", "-"],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=out)
+            proc = sandbox.popen(["ffmpeg", "-nostdin", "-v", "error", *SAFE_INPUT, "-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "null", "-"], [path],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=out)
             try:
                 while proc.poll() is None:
                     if cancelled():
@@ -178,10 +180,10 @@ def _stamp(st):
     return st.st_size, st.st_mtime_ns, st.st_ino
 
 
-def _execute(cmd, tmp, total, progress, cancelled, ok):
+def _execute(cmd, path, tmp, total, progress, cancelled, ok):
     """Run the muxer, reporting how much of the output exists so far."""
     with tempfile.TemporaryFile() as out:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        proc = sandbox.popen(cmd, [path], [tmp], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         try:
             while proc.poll() is None:
                 if cancelled():
@@ -236,7 +238,8 @@ def remux(path, info, order, languages=None, progress=lambda n: None, cancelled=
     if os.path.lexists(tmp):  # never write through something that is already there, such as a planted link
         os.remove(tmp)
     try:
-        _execute(cmd, tmp, st.st_size, progress, cancelled, ok)
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        _execute(cmd, path, tmp, st.st_size, progress, cancelled, ok)
         new = probe(tmp)
         _verify(info, full, audio, new, os.path.getsize(tmp), st.st_size)
         if cancelled():
@@ -272,7 +275,7 @@ def relabel(path, info, languages):
         return None
     expected = [{**t, "lang": languages.get(t["id"], t["lang"])} for t in info["tracks"]]
     if path.lower().endswith(".mkv"):
-        edit = lambda langs: run(["mkvpropedit", path, *[x for i, code in langs.items() for x in ("--edit", f"track:a{i + 1}", "--set", f"language={code}")]], ok=(0, 1))
+        edit = lambda langs: run(["mkvpropedit", path, *[x for i, code in langs.items() for x in ("--edit", f"track:a{i + 1}", "--set", f"language={code}")]], ok=(0, 1), write=[path])
         undo = lambda: edit({i: audio[i]["lang"] for i in nth})
         try:
             edit(nth)
@@ -349,8 +352,8 @@ def _mp4_languages(f):
 
 def sample(path, nth, start, seconds=20):
     """A short clip of one audio track as a WAV file, to hear which language it is."""
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *SAFE_INPUT, "-ss", f"{start:.1f}", "-i", path, "-map", f"0:a:{int(nth)}", "-t", str(seconds),
-                        "-ac", "1", "-ar", "22050", "-f", "s16le", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    r = sandbox.run(["ffmpeg", "-nostdin", "-v", "error", *SAFE_INPUT, "-ss", f"{start:.1f}", "-i", path, "-map", f"0:a:{int(nth)}", "-t", str(seconds),
+                        "-ac", "1", "-ar", "22050", "-f", "s16le", "-"], [path], timeout=60)
     if not r.stdout:
         raise RuntimeError(r.stderr.decode("utf-8", "replace").strip()[-200:] or "there is no sound at this point")
     out = io.BytesIO()

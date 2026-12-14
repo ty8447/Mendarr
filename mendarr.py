@@ -7,7 +7,7 @@ Usage:
   mendarr.py probe FILE...    show audio/track order of files (proof step)
   mendarr.py fix FILE...      fix specific files now (ignores dry run)
   mendarr.py reset-access     answer every device and address again (clears Allowed Networks, Allowed Hosts and Trusted Proxies)
-  mendarr.py reset-password   set a new web UI password and sign everyone out
+  mendarr.py reset-password   set a new web UI password and sign everyone out, or create the account
 """
 import getpass, logging, os, signal, sys, time
 
@@ -44,11 +44,13 @@ def fix(path):
 def reset_password():
     from server import auth
     user = db.one("SELECT * FROM users ORDER BY id LIMIT 1")
-    if not user:
-        sys.exit("No account yet. Open the web UI to create one.")
-    password = getpass.getpass(f"New password for {user['username']}: ")
-    if problem := auth.problem_with_password(password):
+    name = user["username"] if user else input("Username for the new account: ").strip()
+    password = getpass.getpass(f"New password for {name}: ")
+    if problem := auth.problem_with(name, password):
         sys.exit(problem)
+    if not user:
+        auth.create_first_user(name, password)
+        return print("Account created.")
     auth.set_password(user["id"], password)
     print("Password changed. Everyone has been signed out.")
 

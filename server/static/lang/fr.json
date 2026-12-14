@@ -1041,5 +1041,19 @@
  "The reason can have up to 1000 characters.": "La raison peut contenir jusqu'à 1000 caractères.",
  "Loading": "Chargement",
  "Detect at Once": "Détection simultanée",
- "How many files Detect listens to next to each other. More is faster, but keeps the disks and the processor busier.": "Combien de fichiers Détecter écoute en même temps. Plus, c'est plus rapide, mais les disques et le processeur sont plus sollicités."
+ "How many files Detect listens to next to each other. More is faster, but keeps the disks and the processor busier.": "Combien de fichiers Détecter écoute en même temps. Plus, c'est plus rapide, mais les disques et le processeur sont plus sollicités.",
+ "Audio Language": "Langue audio",
+ "Show titles with an audio track in any of these languages.": "Affiche les titres avec une piste audio dans l'une de ces langues.",
+ "All Languages": "Toutes les langues",
+ "Continue": "Continuer",
+ "Enter Your Password": "Saisissez votre mot de passe",
+ "This protects your server if someone else gets hold of your session. You won't be asked again for 15 minutes.": "Cela protège votre serveur si quelqu'un d'autre s'empare de votre session. Il ne vous sera pas redemandé pendant 15 minutes.",
+ "That needs your password.": "Votre mot de passe est nécessaire pour cela.",
+ "On Security Event": "Lors d'un événement de sécurité",
+ "Media Tools Isolated": "Outils multimédias isolés",
+ "Partly": "En partie",
+ "Other web sites can't use Mendarr.": "Les autres sites web ne peuvent pas utiliser Mendarr.",
+ "The account can only be created from your own network, at an address such as http://192.168.1.10:8787.": "Le compte ne peut être créé que depuis votre propre réseau, à une adresse comme http://192.168.1.10:8787.",
+ "That password is too easy to guess. Three or four random words work well.": "Ce mot de passe est trop facile à deviner. Trois ou quatre mots au hasard conviennent bien.",
+ "The container has more rights than it needs": "Le conteneur a plus de droits que nécessaire"
 }

@@ -8,14 +8,14 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password TEXT NOT NULL, created REAL);
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created REAL, seen REAL, ttl INTEGER, ip TEXT, agent TEXT);
+  created REAL, seen REAL, ttl INTEGER, ip TEXT, agent TEXT, confirmed REAL);
 CREATE TABLE IF NOT EXISTS titles(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, year INTEGER, kind TEXT NOT NULL,
   languages TEXT, monitored INTEGER NOT NULL DEFAULT 1, art TEXT, added REAL, tmdb INTEGER, tvdb INTEGER, original TEXT, requested_by TEXT,
   seasons_off TEXT);
 CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title_id INTEGER REFERENCES titles(id),
   season INTEGER, episode INTEGER, size INTEGER, mtime REAL, nlink INTEGER, duration REAL, tracks TEXT,
   status TEXT NOT NULL DEFAULT 'new', detail TEXT, tries INTEGER NOT NULL DEFAULT 0, monitored INTEGER NOT NULL DEFAULT 1,
-  manual INTEGER NOT NULL DEFAULT 0, checked REAL, fixed_at REAL, added REAL, unlabeled INTEGER NOT NULL DEFAULT 0);
+  manual INTEGER NOT NULL DEFAULT 0, checked REAL, fixed_at REAL, added REAL, unlabeled INTEGER NOT NULL DEFAULT 0, audio TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS heard(media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, nth INTEGER NOT NULL,
   result TEXT NOT NULL, time REAL NOT NULL, PRIMARY KEY(media_id, nth));
 CREATE INDEX IF NOT EXISTS media_title ON media(title_id);
@@ -85,11 +85,23 @@ def unlabeled(tracks):
     return sum(t["type"] == "audio" and t["lang"] == "und" for t in tracks)
 
 
+def audio(tracks):
+    """The languages of the audio tracks, with a space around each, to filter by: ' eng jpn '."""
+    found = sorted({t["lang"] for t in tracks if t["type"] == "audio"})
+    return f" {' '.join(found)} " if found else ""
+
+
 def init(path):
     """Open (or create) the database. Returns True if it was used by the pre-GUI version and has just been upgraded."""
     global _path
     _path = path
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    for name in (path, path + "-wal", path + "-shm"):  # they hold keys, so nobody else on the server may read them, not even for a moment
+        try:
+            os.close(os.open(name, os.O_RDONLY | (os.O_CREAT if name == path else 0), 0o600))
+            os.chmod(name, 0o600)
+        except OSError:
+            pass
     c = conn()
     c.execute("PRAGMA journal_mode=WAL")
     tables = {r["name"] for r in rows("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -106,6 +118,13 @@ def init(path):
             run("ALTER TABLE media ADD COLUMN unlabeled INTEGER NOT NULL DEFAULT 0")
             for m in rows("SELECT id, tracks FROM media WHERE tracks LIKE '%\"und\"%'"):
                 run("UPDATE media SET unlabeled=? WHERE id=?", unlabeled(json.loads(m["tracks"])), m["id"])
+    if "confirmed" not in {r["name"] for r in rows("PRAGMA table_info(sessions)")}:  # new in 3.7
+        run("ALTER TABLE sessions ADD COLUMN confirmed REAL")
+    if "audio" not in {r["name"] for r in rows("PRAGMA table_info(media)")}:  # new in 3.7
+        with transaction():
+            run("ALTER TABLE media ADD COLUMN audio TEXT NOT NULL DEFAULT ''")
+            for m in rows("SELECT id, tracks FROM media WHERE tracks IS NOT NULL"):
+                run("UPDATE media SET audio=? WHERE id=?", audio(json.loads(m["tracks"])), m["id"])
     have = {r["name"] for r in rows("PRAGMA table_info(issues)")}
     for column, kind in (("approved", "INTEGER NOT NULL DEFAULT 0"), ("auto_started", "REAL"), ("replied", "TEXT")):  # new in 3.5
         if column not in have:
@@ -121,8 +140,4 @@ def init(path):
     if upgraded:  # old rows have no track details, so the next scan re-reads each file; "fixed" history is kept
         run("INSERT OR IGNORE INTO media(path, size, mtime, status, checked, fixed_at, added) "
             "SELECT path, size, mtime, 'new', checked, CASE status WHEN 'fixed' THEN checked END, ? FROM files", time.time())
-    try:
-        os.chmod(path, 0o600)  # holds the Plex token and password hash
-    except OSError:
-        pass
     return upgraded

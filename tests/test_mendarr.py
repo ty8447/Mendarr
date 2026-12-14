@@ -99,7 +99,7 @@ class Remux(Case):
     def test_mp4_with_chapters(self):
         p = make(self.file("a.mp4"), ["jpn", "eng"], chapters=True)
         self.fix(p)
-        out = json.loads(media.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", p]))
+        out = json.loads(media.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", p], read=[p]))
         self.assertEqual([c["tags"]["title"] for c in out["chapters"]], ["One", "Two"])
 
     def test_m4v_with_eac3(self):
@@ -392,8 +392,8 @@ class Security(Case):
 
     def test_password_change_signs_out_others(self):
         a, b = self.client(), self.client()
-        self.assertEqual(a.post("/api/account", json=dict(current="nope", new="x" * 12)).status_code, 400)
-        self.assertEqual(a.post("/api/account", json=dict(current=PASSWORD, new="x" * 12)).status_code, 200)
+        self.assertEqual(a.post("/api/account", json=dict(current="nope", new="maple river stone")).status_code, 400)
+        self.assertEqual(a.post("/api/account", json=dict(current=PASSWORD, new="maple river stone")).status_code, 200)
         self.assertEqual((a.get("/api/status").status_code, b.get("/api/status").status_code), (200, 401))
 
     def test_logout(self):
@@ -921,6 +921,35 @@ class Library(Case):
         pages = [c.get(f"/api/titles?size=3&page={p}").json["items"] for p in (1, 2, 3)]
         self.assertEqual([len(p) for p in pages], [3, 1, 0])
         self.assertEqual(len({t["id"] for p in pages for t in p}), 4)
+
+    def test_filter_by_audio_language(self):
+        for n, tracks in dict(Both=["jpn", "eng"], English=["eng"], French=["fre"], Untold=["und"]).items():
+            make(self.file("movies", n, "x.mkv"), tracks)
+        for e, lang in ((1, "eng"), (2, "spa")):
+            make(self.file("tv", "Serial", "Season 01", f"Serial S01E0{e}.mkv"), [lang])
+        self.scan()
+        c = self.client()
+        names = lambda q: [t["name"] for t in c.get("/api/titles?" + q).json["items"]]
+
+        def check():
+            self.assertEqual(names("audio=eng"), ["Both", "English", "Serial"])
+            self.assertEqual(names("audio=jpn,fre"), ["Both", "French"])  # any of them
+            self.assertEqual(names("audio=spa"), ["Serial"])
+            self.assertEqual(names("audio=und"), ["Untold"])
+            self.assertEqual(c.get("/api/titles").json["audio"], dict(eng=3, jpn=1, fre=1, spa=1, und=1))
+        check()
+        for none in ("audio=ger", "audio=en", "audio=%25", "audio=eng%20jpn%20x", "audio=')%20OR%201=1--"):
+            self.assertEqual(names(none), [], none)
+        self.assertEqual(len(names("audio=")), 5)
+        self.assertEqual(len(names("audio=" + "eng," * 5000)), 3)
+        self.assertEqual(names("audio=eng&kind=movie&q=Bot"), ["Both"])
+        r = c.get("/api/titles?audio=spa,fre").json
+        self.assertEqual((r["filters"]["all"], r["audio"]["eng"]), (dict(titles=2, files=2), 3))  # each language keeps its own count
+        both = c.get("/api/titles?audio=eng&filter=no_preferred").json
+        self.assertEqual(both["total"], both["filters"]["no_preferred"]["titles"])
+        db.run("ALTER TABLE media DROP COLUMN audio")  # a database from before 3.7
+        db.init(db._path)
+        check()
 
     def test_unknown_language_is_set_by_hand(self):
         a, b, two = (make(self.file("tv", "Course", "Season 01", f"Course S01E0{i + 1}.{x}"), l) for i, (x, l) in enumerate((("mkv", ["fre", "und"]), ("mp4", ["und"]), ("mkv", ["und", "und"]))))

@@ -41,6 +41,19 @@ def plex_ready():
     return bool(config.get("plex_url") and config.get("plex_token"))
 
 
+LOCKED = ("--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID "
+          "--cap-add=DAC_OVERRIDE --pids-limit=200")
+
+
+def _unlocked():
+    """Was the container started without the limits in the template? Asks the main thread, as the others may have given up rights."""
+    try:
+        with open("/proc/self/status") as f:
+            return "NoNewPrivs:\t0" in f.read()
+    except OSError:
+        return False
+
+
 def health():
     """Things that need the user's attention: [{level, message, fix}]."""
     out = []
@@ -50,6 +63,8 @@ def health():
             add("error", f"{tool} is not installed", "Use the published container image, which includes it.")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         add("info", "The app runs as root", "Remove PUID=0 from the container, or set PUID and PGID to the owner of your media.")
+    if os.path.exists("/.dockerenv") and _unlocked():
+        add("info", "The container has more rights than it needs", "Add this to Extra Parameters in Unraid (Advanced View): " + LOCKED)
     for d in config.get("media_dirs"):
         if config.system_folder(d):
             add("error", f"Root folder {d} belongs to the container itself and is ignored", "Choose the folder that holds your media in Settings > Media Management.")
@@ -200,7 +215,8 @@ class Engine:
             if error:
                 db.run("UPDATE media SET status='error', detail=?, tries=tries+1 WHERE path=?", error[:500], path)
             else:
-                db.run("UPDATE media SET tracks=?, duration=?, unlabeled=? WHERE path=?", json.dumps(info["tracks"]), info["duration"], db.unlabeled(info["tracks"]), path)
+                db.run("UPDATE media SET tracks=?, duration=?, unlabeled=?, audio=? WHERE path=?", json.dumps(info["tracks"]), info["duration"], db.unlabeled(info["tracks"]),
+                       db.audio(info["tracks"]), path)
             return db.value("SELECT id FROM media WHERE path=?", path)
 
     def read_ahead(self, path, known):

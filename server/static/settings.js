@@ -477,11 +477,19 @@ async function tasksPage() {
       h("td", { class: "right" }, h("button", { class: "btn plain", disabled: t.running, title: "Run now", "aria-label": L`Run ${t.name} now`, onclick: act(async () => { await api(`tasks/${t.id}`, "POST", {}); toast(L`${t.name} started`, "info"); await poll(); setTimeout(() => render(true), 1500); }) }, icon("scan")))))))))] };
 }
 
+async function download(href, name) {
+  await api("confirm"); // asks for the password if that was a while ago
+  const a = h("a", { href, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
 async function backupPage() {
   const list = await api("backups");
   return { tools: [tool("download", "Backup Now", act(async () => { await api("tasks/backup", "POST", {}); toast("Backup created"); render(); }))], nodes: [
     list.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Name", "Type", "Size", "Time", ""].map((x) => h("th", {}, x)))),
-      h("tbody", {}, list.map((b) => h("tr", {}, h("td", { class: "name" }, h("a", { class: "link", href: `api/backups/${b.name}`, download: b.name }, b.name)), h("td", {}, b.type === "manual" ? "Manual" : "Scheduled"), h("td", { class: "num nowrap" }, bytes(b.size)), h("td", { class: "nowrap", title: full(b.time) }, ago(b.time)),
+      h("tbody", {}, list.map((b) => h("tr", {}, h("td", { class: "name" }, h("button", { class: "link", onclick: act(() => download(`api/backups/${b.name}`, b.name)) }, b.name)), h("td", {}, b.type === "manual" ? "Manual" : "Scheduled"), h("td", { class: "num nowrap" }, bytes(b.size)), h("td", { class: "nowrap", title: full(b.time) }, ago(b.time)),
         h("td", { class: "right" }, h("button", { class: "btn plain", title: "Delete", "aria-label": L`Delete ${b.name}`, onclick: act(async () => { if (await confirmDialog("Delete Backup", L`Delete ${b.name}?`, "Delete", true)) { await api(`backups/${b.name}`, "DELETE"); render(); } }) }, icon("x")))))))) : h("div", { class: "empty" }, h("h2", {}, "No backups yet")),
     h("p", { class: "dim" }, "A backup holds your settings, account, per-title choices and history, including your Plex token, so keep downloads somewhere safe. To restore one: stop the container, delete state.db, state.db-wal and state.db-shm from the config folder, unzip the backup there, and start the container again.")] };
 }
