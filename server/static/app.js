@@ -304,8 +304,7 @@ let side, nowPanel, main, toolbar, queueBadge, healthBadges, issueBadge;
 
 const navLink = (to, name, extra) => h("a", { href: "#/" + to, class: "sub" }, name, extra);
 function drawNav() { // the categories may have changed
-  const own = categories.map((c) => navLink(`library?category=${c.id}`, txt(c.name)));
-  side.querySelector(".subs").replaceChildren(...NAV[0][3].map(([to, name]) => navLink(to, name)), ...own);
+  side.querySelector(".subs").replaceChildren(...categories.map((c) => navLink(c.kind ? `library?kind=${c.kind}` : `library?category=${c.id}`, c.kind ? c.name : txt(c.name))));
 }
 const userMenu = () => menuTool("user", `${user}`, [
   { label: "Username and Password", pick: () => accountDialog() },
@@ -543,7 +542,7 @@ async function libraryView(_, p) {
       tool("scan", "Scan Library", async () => { await api("tasks/scan", "POST", {}); toast("Scan started", "info"); poll(); }),
       c.needs_fix > 0 && status.dry_run && tool("wrench", L`Fix All (${c.needs_fix})`, () => turnOffDryRun()), h("span", { class: "grow" }),
       r.items.length > 0 && tool("select", picked ? "Stop Selecting" : "Select Titles", () => { picked = picked ? null : new Set(); render(true); }),
-      tool("layers", "Categories", () => categoriesDialog()),
+      tool("layers", "Tabs", () => tabsDialog()),
       !asTable && tool("eye", "Options", () => optionsDialog()),
       h("i", { class: "tool-line" }),
       menuTool(asTable ? "list" : "grid", "View", [["posters", "Posters"], ["table", "Table"]].map(([k, label]) => ({ label, on: (k === "table") === asTable, pick: () => { localStorage.view = k; render(true); } }))),
@@ -571,22 +570,32 @@ function emptyLibrary(p, go) {
   return status.scan.running ? h("div", { class: "empty" }, h("h2", {}, "Reading your library"), h("p", {}, "Titles appear here as they are found."))
     : h("div", { class: "empty" }, h("h2", {}, "No media found"), h("p", {}, "Check that a root folder points at your library inside the container, then scan again."), h("a", { class: "btn primary", href: "#/settings/mediamanagement" }, "Open settings"));
 }
-// ---- library categories ----
+// ---- the tabs of the library ----
+
+let tabsList; // the list on screen, in the dialog or in the settings
+const inLibrary = () => /^#\/library\b/.test(location.hash || "#/library");
 
 async function categoriesChanged() {
   categories = await api("categories");
   drawNav();
-  await render(true);
+  tabsList?.();
+  if (inLibrary()) await render(true); // and not on a settings page, which could lose changes
 }
 
-function categoriesDialog() {
+// Every tab with its folders, to edit and to put in order. before: called before another dialog opens.
+function tabsEditor(before = () => {}) {
   const list = h("div", {});
-  const draw = () => list.replaceChildren(categories.length ? rankList(categories, { key: (c) => c.id, name: (c) => c.name, row: (c) => h("div", { class: "row tight" }, h("div", { class: "grow" }, h("b", {}, txt(c.name)), h("div", { class: "path" }, txt(c.folders.join(", ")))),
-    h("button", { type: "button", class: "btn", onclick: () => { d.close(); categoryDialog(c); } }, "Edit")),
-  change: async (next) => { categories = next; try { await api("categories/order", "POST", { ids: next.map((c) => c.id) }); drawNav(); } catch (e) { toast(e.message, true); } } }) : h("p", { class: "dim" }, "No categories yet."));
-  const d = modal("Library Categories", [h("p", {}, "A category is an extra tab under Library that shows only the titles in the folders you choose."), list], [
-    h("button", { class: "btn", onclick: () => d.close() }, "Close"), h("button", { class: "btn primary", onclick: () => { d.close(); categoryDialog(); } }, icon("plus"), "Add Category")]);
-  draw();
+  tabsList = () => list.replaceChildren(rankList(categories, { key: (c) => c.id, name: (c) => c.name, row: (c) => h("div", { class: "row tight" }, h("div", { class: "grow" }, h("b", {}, c.kind ? c.name : txt(c.name)), h("div", { class: "path" }, c.folders.length ? txt(c.folders.join(", ")) : c.kind === "movie" ? "Every movie" : "Every TV show")),
+    h("button", { type: "button", class: "btn", onclick: () => { before(); categoryDialog(c); } }, "Edit")),
+  change: async (next) => { categories = next; try { await api("categories/order", "POST", { ids: next.map((c) => c.id) }); drawNav(); } catch (e) { toast(e.message, true); } } }));
+  tabsList();
+  return [h("p", { class: "dim" }, "The tabs under Library. Link each one to the folders it should show, and drag to change their order."), list];
+}
+const addTabButton = (before = () => {}) => h("button", { type: "button", class: "btn primary", onclick: () => { before(); categoryDialog(); } }, icon("plus"), "Add Tab");
+
+function tabsDialog() {
+  const close = () => d.close();
+  const d = modal("Library Tabs", tabsEditor(close), [h("button", { class: "btn", onclick: close }, "Close"), addTabButton(close)]);
 }
 
 async function categoryDialog(item) {
@@ -596,7 +605,7 @@ async function categoryDialog(item) {
   for (const path of chosenFolders) if (!folders.some((f) => f.path === path)) folders.push({ path, titles: 0 });
   let typed = !!item;
   const name = h("input", { value: item?.name || "", maxlength: "40", oninput: () => { typed = true; } });
-  const separate = h("input", { type: "checkbox", checked: item ? item.separate : true });
+  const separate = h("input", { type: "checkbox", checked: !!item?.separate });
   const list = h("div", { class: "folders" }), find = h("input", { type: "search", placeholder: "Search folders", "aria-label": "Search folders", spellcheck: "false", oninput: () => draw() });
   const draw = () => {
     const q = find.value.trim().toLowerCase(), shown = folders.filter((f) => !q || f.path.toLowerCase().includes(q)).slice(0, 300);
@@ -615,17 +624,17 @@ async function categoryDialog(item) {
   };
   draw();
   const path = item ? `categories/${item.id}` : "categories";
-  const d = modal(item ? "Edit Category" : "Add Category", [plainField("Name", name),
-    h("div", { class: "field" }, h("span", { class: "flabel" }, "Folders"), h("div", { class: "stack full" }, folders.length > 8 && find, list, h("span", { class: "help" }, "Folders in your root folders that hold titles. New titles in them are included automatically."))),
-    plainField("Keep Separate", separate, "Leave these titles out of Movies and TV Shows. They stay in Library, which shows everything.")], [
-    item && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Delete Category", L`Delete the category ${item.name}? Its titles and files stay.`, "Delete", true)) { await api(path, "DELETE"); d.close(); if (location.hash.includes(`category=${item.id}`)) location.hash = "#/library"; await categoriesChanged(); } }) }, "Delete"),
+  const d = modal(item?.kind ? item.name : item ? "Edit Tab" : "Add Tab", [!item?.kind && plainField("Name", name),
+    h("div", { class: "field" }, h("span", { class: "flabel" }, "Folders"), h("div", { class: "stack full" }, folders.length > 8 && find, list, h("span", { class: "help" }, item?.kind === "movie" ? "Tick the folders this tab shows, as many as you want. With none ticked it shows every movie." : item?.kind ? "Tick the folders this tab shows, as many as you want. With none ticked it shows every TV show." : "Tick the folders this tab shows, as many as you want. New titles in them are included automatically."))),
+    !item?.kind && plainField("Keep Separate", separate, "Leave these titles out of Movies and TV Shows. They stay in Library, which shows everything.")], [
+    item && !item.kind && h("button", { class: "btn danger left", onclick: act(async () => { if (await confirmDialog("Delete Tab", L`Delete the tab ${item.name}? Its titles and files stay.`, "Delete", true)) { await api(path, "DELETE"); d.close(); if (location.hash.includes(`category=${item.id}`)) location.hash = "#/library"; await categoriesChanged(); } }) }, "Delete"),
     h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
     h("button", { class: "btn primary", onclick: act(async () => {
       const r = await api(path, item ? "PUT" : "POST", { name: name.value, folders: [...chosenFolders], separate: separate.checked });
       toast("Saved");
       d.close();
       await categoriesChanged();
-      if (!item) location.hash = `#/library?category=${r.id}`;
+      if (!item && inLibrary()) location.hash = `#/library?category=${r.id}`;
     }) }, "Save")]);
 }
 
@@ -650,6 +659,8 @@ async function titleView(id) {
     const key = t.kind === "show" ? f.season : "files";
     seasons.set(key, [...(seasons.get(key) || []), f]);
   }
+  const chapter = (s) => t.chapters[s]; // the folder name of a course's chapter
+  const seasonName = (s) => (chapter(s) ? chapter(s) : s === 0 ? tr("Specials") : s == null ? tr("Other files") : L`Season ${s}`);
   const todo = t.files.filter((f) => f.status === "needs_fix" && !f.job).length;
   const unknown = t.files.filter((f) => f.status !== "error" && f.tracks.filter((x) => x.type === "audio" && x.lang === "und").length > 0).length;
   const open = [...seasons.keys()].every((s) => openSeasons.has(`${id}/${s}`)), total = (files) => bytes(files.reduce((a, f) => a + (f.size || 0), 0));
@@ -684,11 +695,11 @@ async function titleView(id) {
         const key = `${id}/${s}`, good = files.filter((f) => ["ok", "single_audio", "manual"].includes(f.status)).length;
         if (seasons.size === 1) openSeasons.add(key);
         return h("details", { class: "season", open: openSeasons.has(key), ontoggle: (e) => openSeasons[e.target.open ? "add" : "delete"](key) },
-          h("summary", {}, icon("chevron"), bookmark(files.some((f) => f.monitored), s === 0 ? "Specials" : s == null ? "These files" : L`Season ${s}`, () => { const on = !files.some((f) => f.monitored); return patch({ season: s, season_monitored: on }, on ? "Season monitored" : "Season no longer monitored"); }), h("h2", {}, s === 0 ? "Specials" : s == null ? "Other files" : L`Season ${s}`), h("span", { class: "count num " + (good === files.length ? "good" : "todo"), title: L`${good} of ${files.length} in order` }, `${good} / ${files.length}`), h("span", { class: "dim num" }, total(files)), h("span", { class: "grow" }),
-            files.some((f) => f.status === "needs_fix" && !f.job) && h("button", { class: "btn plain", title: "Fix this season", "aria-label": "Fix this season", onclick: act(async (e) => {
+          h("summary", {}, icon("chevron"), bookmark(files.some((f) => f.monitored), seasonName(s), () => { const on = !files.some((f) => f.monitored); return patch({ season: s, season_monitored: on }, chapter(s) ? (on ? "Chapter monitored" : "Chapter no longer monitored") : on ? "Season monitored" : "Season no longer monitored"); }), h("h2", {}, txt(seasonName(s))), h("span", { class: "count num " + (good === files.length ? "good" : "todo"), title: L`${good} of ${files.length} in order` }, `${good} / ${files.length}`), h("span", { class: "dim num" }, total(files)), h("span", { class: "grow" }),
+            files.some((f) => f.status === "needs_fix" && !f.job) && h("button", { class: "btn plain", title: chapter(s) ? "Fix this chapter" : "Fix this season", "aria-label": chapter(s) ? "Fix this chapter" : "Fix this season", onclick: act(async (e) => {
               e.preventDefault();
               const ids = files.filter((f) => f.status === "needs_fix" && !f.job).map((f) => f.id);
-              if (await confirmDialog(L`Fix ${plural(ids.length, "File")}`, L`The audio tracks in this season will be put in the order of your language ranking.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { toast(L`${plural((await bulk("fix", ids)).count, "file")} queued`, "info"); await poll(); render(true); }
+              if (await confirmDialog(L`Fix ${plural(ids.length, "File")}`, L`The audio tracks will be put in the order of your language ranking. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { toast(L`${plural((await bulk("fix", ids)).count, "file")} queued`, "info"); await poll(); render(true); }
             }) }, icon("wrench"))), table(files));
       })],
   };
