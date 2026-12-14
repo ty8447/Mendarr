@@ -115,6 +115,8 @@ def init(path):
     for place, kind in ((-2, "movie"), (-1, "show")):  # the tabs Movies and TV Shows; without folders they go by kind
         if not value("SELECT 1 FROM categories WHERE kind=?", kind):
             run("INSERT INTO categories(name, folders, place, kind) VALUES(?,'[]',?,?)", f":{kind}", place, kind)
+    # A video without video is damaged, which older versions didn't notice. The next scan reads it again.
+    run("UPDATE media SET mtime=0, tries=0 WHERE path LIKE '%.mkv' AND tracks IS NOT NULL AND tracks NOT LIKE '%\"type\": \"video\"%'")
     run("CREATE INDEX IF NOT EXISTS media_unlabeled ON media(unlabeled) WHERE unlabeled>0")
     if upgraded:  # old rows have no track details, so the next scan re-reads each file; "fixed" history is kept
         run("INSERT OR IGNORE INTO media(path, size, mtime, status, checked, fixed_at, added) "

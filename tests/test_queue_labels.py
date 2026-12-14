@@ -60,6 +60,33 @@ class QueueOrder(Case):
         self.assertEqual(self.client(False).post("/api/queue/move", json=dict(ids=[1], to="top")).status_code, 401)
 
 
+class Folders(Case):
+    def test_remembered_folders_never_let_anything_out(self):
+        inside = make(self.file("movies", "A", "a.mkv"), ["und"], seconds=1)
+        secret = make(os.path.join(self.dir, "secret", "A", "a.mkv"), ["und"], seconds=1)
+        self.assertTrue(config.allowed(inside))
+        self.assertFalse(config.allowed(secret))
+        folder = os.path.dirname(inside)
+        os.rename(folder, folder + ".old")
+        os.symlink(os.path.dirname(secret), folder)
+        self.assertFalse(config.allowed(inside))  # at once, although the folders themselves were just looked at
+        root = config.roots()[0]
+        os.rename(root, root + ".old")
+        os.symlink(os.path.join(self.dir, "secret"), root)
+        self.assertFalse(config.allowed(os.path.join(root, "A", "a.mkv")))
+
+    def test_the_disk_is_not_asked_for_every_file(self):
+        for n in range(30):
+            make(self.file("movies", f"M{n} (2001)", "m.mkv"), ["und"], seconds=1) if n < 2 else None
+        self.scan()
+        config._known = {"key": None}
+        with mock.patch.object(config, "system_folder", wraps=config.system_folder) as asked:
+            for _ in range(50):
+                labels._cache = (None, [])
+                labels.groups()
+        self.assertLessEqual(asked.call_count, 3 * len(config.get("media_dirs")))
+
+
 class Relabel(Case):
     def content(self, path):
         """A hash of every packet, to prove that only the label changed."""
@@ -80,6 +107,40 @@ class Relabel(Case):
                     self.assertEqual(self.content(path), packets)
                     if not name.endswith("mkv"):
                         self.assertEqual(os.stat(path).st_size, st.st_size)
+
+    def test_other_video_called_mkv_gets_a_full_copy(self):
+        made = make(self.file("movies", "A", "a.mp4"), ["und"])
+        path = self.file("movies", "A", "a.mkv")
+        os.rename(made, path)
+        self.scan()
+        info, data = media.probe(path), open(path, "rb").read()
+        self.assertGreater(info["duration"], 0)
+        self.assertIsNone(media.relabel(path, info, {media.audio_of(info["tracks"])[0]["id"]: "jpn"}))
+        self.assertEqual(open(path, "rb").read(), data)
+        self.engine.tag_unknown([db.value("SELECT id FROM media")], ["jpn"])
+        self.drain()
+        self.assertEqual((langs(path), db.value("SELECT status FROM media")), ("jpn", "single_audio"))
+        self.assertEqual(open(path, "rb").read(4).hex(), "1a45dfa3")
+
+    def test_video_without_its_start_is_damaged(self):
+        path = self.file("movies", "A", "a.mkv")
+        os.makedirs(os.path.dirname(path))
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=5", "-c:a", "ac3", "-f", "ac3", path], check=True)  # all that is recognized
+        data = open(path, "rb").read()
+        with self.assertRaisesRegex(RuntimeError, "start of the file is missing"):
+            media.probe(path)
+        self.scan()
+        self.assertEqual(db.value("SELECT status FROM media"), "error")
+        self.assertEqual(media.check(path, self.file("movies"))[0], "damaged")
+        # An older version took it for a file with one track.
+        tracks = json.dumps([media.track(0, "audio", "und", False, False)])
+        db.run("UPDATE media SET status='single_audio', detail=NULL, tries=0, unlabeled=1, tracks=?", tracks)
+        self.scan()
+        self.assertEqual(db.value("SELECT status FROM media"), "single_audio")  # unchanged, so it isn't read
+        db.init(db._path)
+        self.scan()
+        self.assertEqual(db.value("SELECT status FROM media"), "error")
+        self.assertEqual(open(path, "rb").read(), data)
 
     def test_undone_when_it_does_not_read_back(self):
         for name in ("a.mkv", "a.mp4"):

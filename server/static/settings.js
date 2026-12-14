@@ -113,7 +113,8 @@ async function mediaManagementPage(s, form) {
       form.number("min_free_space_gb", "Minimum Free Space", "Gigabytes. Don't fix a file if that would leave less free space on its disk while both copies exist.", { advanced: true })),
     fieldset("Library Scan",
       form.number("interval_minutes", "Scan Interval", "Minutes between scans. Sonarr and Radarr imports are checked right away."),
-      form.number("min_file_age_minutes", "Minimum Age", "Minutes. Scans skip files changed more recently than this, in case they are still copying.", { advanced: true })),
+      form.number("min_file_age_minutes", "Minimum Age", "Minutes. Scans skip files changed more recently than this, in case they are still copying.", { advanced: true }),
+      form.number("detect_at_once", "Detect at Once", "How many files Detect listens to next to each other. More is faster, but keeps the disks and the processor busier.", { advanced: true })),
     fieldset("Permissions",
       form.toggle("set_permissions", "Set Permissions", "Set the access rights of files that Mendarr writes. When off, they keep the rights and owner the original had."),
       form.under("set_permissions",
@@ -440,7 +441,7 @@ async function uiPage(s, form, data) {
 }
 
 async function uiLanguageDialog() {
-  const r = await api("settings"), now = r.settings.ui_language.value;
+  const r = await waiting(api("settings")), now = r.settings.ui_language.value;
   const pick = h("select", { class: "medium" }, [["auto", "Auto"], ...Object.entries(r.ui_languages)].map(([v, l]) => h("option", { value: v, selected: v === now }, l)));
   const d = modal("Language", [plainField("UI Language", pick, "Auto follows your browser.")], [h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), h("button", { class: "btn primary", onclick: act(async () => {
     if (pick.value !== now) { await api("settings", "PUT", { changes: { ui_language: pick.value } }); await loadPreferences(); await poll(); }

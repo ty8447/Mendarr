@@ -1,11 +1,11 @@
 """Settings. Effective value = saved in the web UI, else the container variable, else the default."""
-import glob, ipaddress, json, logging, os, re, secrets
+import glob, ipaddress, json, logging, os, re, secrets, time
 from urllib.parse import urlsplit
 
 from . import db
 from .media import LANGUAGES, norm, plan
 
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 
 ORIGINAL = "original"  # in a ranking: the language the title was made in, as known by Sonarr or Radarr
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
@@ -36,6 +36,7 @@ SETTINGS = {
     "untagged_language": ("UNTAGGED_LANGUAGE", "", lambda s: norm(s) if s.strip() else ""),
     "monitor_new": ("MONITOR_NEW", "true", _bool),
     "interval_minutes": ("INTERVAL_MINUTES", "60", int),
+    "detect_at_once": ("DETECT_AT_ONCE", "3", int),
     "min_file_age_minutes": ("MIN_FILE_AGE_MINUTES", "30", int),
     "dry_run": ("DRY_RUN", "true", _bool),
     "skip_hardlinked": ("SKIP_HARDLINKED", "true", _bool),
@@ -90,7 +91,7 @@ SETTINGS = {
 }
 SECRET = {"plex_token", "proxy_password"}
 BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
-NUMBERS = {"interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
+NUMBERS = {"detect_at_once": (1, 8, "files"), "interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
            "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days"),
            "issues_poll_minutes": (1, 1440, "minutes"), "issues_retry_hours": (1, 720, "hours"), "issues_max_searches": (1, 20, "searches"), "issues_auto_limit": (0, 1000, "repairs"),
            "min_free_space_gb": (0, 100_000, "gigabytes"), "log_size_limit": (1, 10, "megabytes"), "proxy_port": (1, 65535, "a port"),
@@ -366,15 +367,30 @@ def system_folder(path):
     return real == "/" or any(real == d or real.startswith(d + "/") for d in own)
 
 
+_known = {"key": None}  # where the root folders lead, for two seconds: asking the disk again for each of 20,000 files takes minutes
+
+
+def _roots():
+    global _known
+    dirs = get("media_dirs")
+    key, now = (db._path, *dirs), time.monotonic()
+    known = _known
+    if known["key"] != key or now > known["until"]:
+        good = [d for d in dirs if not system_folder(d)]
+        known = dict(key=key, until=now + 2, roots=good, real=[os.path.realpath(d) for d in good])
+        _known = known
+    return known
+
+
 def roots():
     """The only folders this app may look in."""
-    return [d for d in get("media_dirs") if not system_folder(d)]
+    return list(_roots()["roots"])
 
 
 def allowed(path):
     """The one rule for touching a file: it is in a root folder, and still is after following every symbolic link."""
-    dirs = roots()
-    return inside(path, dirs) and inside(os.path.realpath(path), [os.path.realpath(d) for d in dirs])
+    known = _roots()  # the links in the path itself are always followed anew
+    return inside(path, known["roots"]) and inside(os.path.realpath(path), known["real"])
 
 
 class Rules:
