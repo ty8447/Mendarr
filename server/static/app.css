@@ -329,3 +329,4 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 @keyframes flicker { 0% { filter: none; } 30% { filter: brightness(.95); } 45% { filter: none; } 80% { filter: brightness(1.04); } } @keyframes appear { from { opacity: 0; } to { opacity: 1; } } @keyframes hush { to { color: #0000; } }
 @media (prefers-reduced-motion: reduce) { .film, .frame, .frame i { animation: none; } .spin, .busy::after { animation-duration: 4s, .2s; } }
 .btn.primary.busy::after { background: var(--on-accent); } .btn.danger.busy::after { background: var(--danger-text); }
+.ticks { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 28px; }

@@ -135,8 +135,29 @@ async function api(path, method = "GET", data) {
     user = null;
     boot();
   }
+  if (out.confirm) { // something a stolen session must not be able to do
+    await (typing ||= typePassword().finally(() => { typing = null; }));
+    return api(path, method, data);
+  }
   if (!res.ok) throw Object.assign(new Error(out.error || L`Request failed (${res.status}).`), { fields: out.fields, status: res.status });
   return out;
+}
+
+let typing = null; // the question for the password, if it is on screen
+function typePassword() {
+  return new Promise((resolve, reject) => {
+    let good = false;
+    const pass = h("input", { type: "password", autocomplete: "current-password", required: true, "aria-label": "Password", autofocus: true });
+    const error = h("p", { class: "error-text", role: "alert", hidden: true }), go = h("button", { class: "btn primary" }, "Continue");
+    const d = dialog([h("h2", {}, "Enter Your Password"), h("p", {}, "This protects your server if someone else gets hold of your session. You won't be asked again for 15 minutes."),
+      h("form", { class: "stack full", style: { gap: "14px" }, onsubmit: async (e) => {
+        e.preventDefault();
+        go.disabled = true;
+        try { await api("confirm", "POST", { password: pass.value }); good = true; d.close(); } catch (err) { error.textContent = tr(err.message); error.hidden = false; go.disabled = false; pass.select(); }
+      } }, h("input", { type: "text", autocomplete: "username", value: user || "", hidden: true }), pass, error, h("div", { class: "row" }, go, h("button", { type: "button", class: "btn", onclick: () => d.close() }, "Cancel")))]);
+    d.addEventListener("close", () => (good ? resolve() : reject(new Error(tr("That needs your password.")))));
+    pass.focus();
+  });
 }
 
 // Runs an action from a button: disables it meanwhile and reports problems.
@@ -514,10 +535,22 @@ function endless(first, { path, params, box, draw, end }) {
   return foot;
 }
 
+// Choose audio languages: titles with a file in any of them are shown.
+function audioDialog(found, chosen, pick) {
+  const codes = [...new Set([...Object.keys(found), ...chosen])].map((c) => [c, langName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
+  const boxes = codes.map(([c]) => h("input", { type: "checkbox", value: c, checked: chosen.includes(c) }));
+  const done = (list) => { d.close(); pick(list); };
+  const d = modal("Audio Language", [h("p", { class: "dim" }, "Show titles with an audio track in any of these languages."),
+    h("div", { class: "ticks" }, codes.map(([c, name], i) => h("label", { class: "check" }, boxes[i], h("span", { class: "grow" }, name), h("span", { class: "dim num" }, (found[c] || 0).toLocaleString(locale)))))],
+  [chosen.length > 0 && h("button", { class: "btn left", onclick: () => done([]) }, "All Languages"), h("button", { class: "btn", onclick: () => d.close() }, "Cancel"),
+    h("button", { class: "btn primary", onclick: () => done(boxes.filter((b) => b.checked).map((b) => b.value)) }, "Apply")]);
+}
+
 async function libraryView(_, p) {
   const r = await firstPage("titles", p);
   const go = (change) => { location.hash = url("library", { ...p, ...change }); };
   const c = status.counts, asTable = localStorage.view === "table";
+  const spoken = (p.audio || "").split(",").filter(Boolean), speak = (list) => go({ audio: list.join(",") });
   const category = p.category && categories.find((x) => String(x.id) === p.category);
   const heading = p.q ? L`Results for "${p.q}"` : category ? category.name : p.kind === "movie" ? "Movies" : p.kind === "show" ? "TV Shows" : "Library";
   const shown = FILTERS.filter(([k]) => !k || k === p.filter || k === "needs_fix" || k === "fixed" || r.filters[k].titles);
@@ -564,7 +597,8 @@ async function libraryView(_, p) {
       h("i", { class: "tool-line" }),
       menuTool(asTable ? "list" : "grid", "View", [["posters", "Posters"], ["table", "Table"]].map(([k, label]) => ({ label, on: (k === "table") === asTable, pick: () => { localStorage.view = k; render(true); } }))),
       menuTool("sort", "Sort", SORTS.map(([k, label, natural]) => ({ label, on: k === sort[0], down, pick: () => sortBy(k, natural) }))),
-      menuTool("filter", "Filter", shown.map(([k, label]) => ({ label, on: (p.filter || "") === k, count: size(k).titles, pick: () => go({ filter: k }) })), { active: !!p.filter })],
+      menuTool("filter", "Filter", [...shown.map(([k, label]) => ({ label, on: (p.filter || "") === k, count: size(k).titles, pick: () => go({ filter: k }) })), null,
+        { label: "Audio Language", on: spoken.length > 0, pick: () => audioDialog(r.audio, spoken, speak) }], { active: !!p.filter || spoken.length > 0 })],
     nodes: [
       status.dry_run && c.total > 0 && h("div", { class: "notice" }, h("span", { class: "grow" },
         c.needs_fix ? L`Dry run is on. ${plural(c.needs_fix, "file")} would be fixed; nothing is changed until you turn it off or fix a file yourself.` : "Dry run is on, so new files won't be fixed automatically."),
@@ -572,7 +606,8 @@ async function libraryView(_, p) {
       p.q && h("h1", {}, txt(heading)),
       picked && h("div", { class: "pickbar" }, count, h("span", { class: "grow" }), h("button", { class: "btn", onclick: setPicked(true) }, "Monitor"), h("button", { class: "btn", onclick: setPicked(false) }, "Stop Monitoring"),
         h("button", { class: "btn plain", onclick: () => { picked = null; render(true); } }, "Cancel")),
-      p.filter && h("div", { class: "filters" }, h("button", { "aria-pressed": "true", title: "Show all", onclick: () => go({ filter: "" }) }, FILTERS.find(([k]) => k === p.filter)?.[1] || p.filter, h("span", { class: "num" }, ` ${size(p.filter).titles.toLocaleString(locale)}`), icon("x"))),
+      (p.filter || spoken.length > 0) && h("div", { class: "filters" }, p.filter && h("button", { "aria-pressed": "true", title: "Show all", onclick: () => go({ filter: "" }) }, FILTERS.find(([k]) => k === p.filter)?.[1] || p.filter, h("span", { class: "num" }, ` ${size(p.filter).titles.toLocaleString(locale)}`), icon("x")),
+        spoken.map((l) => h("button", { "aria-pressed": "true", title: "Show all", onclick: () => speak(spoken.filter((x) => x !== l)) }, langName(l), h("span", { class: "num" }, ` ${(r.audio[l] || 0).toLocaleString(locale)}`), icon("x")))),
       body, r.items.length > 0 && endless(r, { path: "titles", params: p, box: rows, draw: item, end: (x) => `${plural(x.total, "title")}, ${plural(files, "file")}` }),
       r.items.length > 0 && h("div", { class: "legend" }, h("div", {}, [["s-good", "In order"], ["s-todo", "Needs fixing, or waiting for a torrent"], ["s-tag", "Language not found"], ["s-bad", "Error"]].map(([cl, l]) => h("span", {}, h("i", { class: cl }), l))),
         h("dl", { class: "num" }, [["Titles", size("").titles], ["Files", size("").files], ["Needs Fixing", size("needs_fix").files], ["Errors", size("error").files], ["Fixed", size("fixed").files], ["Not Monitored", size("unmonitored").files], ["Total File Size", bytes(r.size)]].map(([l, v]) => [h("dt", {}, l), h("dd", {}, v.toLocaleString(locale))]))),
@@ -580,9 +615,9 @@ async function libraryView(_, p) {
   };
 }
 function emptyLibrary(p, go) {
-  if (p.q || p.filter || p.kind || p.category) {
+  if (p.q || p.filter || p.kind || p.category || p.audio) {
     return h("div", { class: "empty" }, h("h2", {}, p.filter === "needs_fix" ? "Nothing needs fixing" : "Nothing here"),
-      h("button", { class: "btn", onclick: () => go({ q: "", filter: "", kind: "", category: "" }) }, "Show the whole library"));
+      h("button", { class: "btn", onclick: () => go({ q: "", filter: "", kind: "", category: "", audio: "" }) }, "Show the whole library"));
   }
   return status.scan.running ? h("div", { class: "empty" }, h("h2", {}, "Reading your library"), h("p", {}, "Titles appear here as they are found."))
     : h("div", { class: "empty" }, h("h2", {}, "No media found"), h("p", {}, "Check that a root folder points at your library inside the container, then scan again."), h("a", { class: "btn primary", href: "#/settings/mediamanagement" }, "Open settings"));
