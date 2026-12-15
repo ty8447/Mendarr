@@ -22,7 +22,7 @@ Only the newest version gets fixes. The image is rebuilt every week, so that it 
    Sonarr, Radarr, Seerr, Jellyfin and Emby, and of your notifications.
 4. System > Log Files shows who signed in and what was changed.
 
-## What it is built to withstand
+## Some things it is built to withstand
 | If this goes wrong | this limits it |
 |---|---|
 | A manipulated video takes over ffmpeg or mkvmerge | The program reaches one file, and no network, keys or other programs |
