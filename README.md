@@ -102,25 +102,6 @@ block that release and search again. This never happens on its own, and is refus
 No GitHub? Copy the folder to `/mnt/user/appdata/mendarr/src` and use `docker-compose.yml` with the
 Compose Manager plugin (or `docker compose up -d --build`).
 
-### Moving from plex-audiofix or overseerr-redownload
-In Unraid, edit the plex-audiofix container, change its name to `mendarr`, its repository to `ghcr.io/ty8447/mendarr:latest` and its icon
-to the address below, and leave `/config` mapped to the folder it already has. Your account, settings, library and history stay. If other
-apps reach it by container name, change the name there too.
-
-Stop overseerr-redownload **before** choosing Repair Automatically, or both download a new copy. Its variables `ALLOWED_ISSUE_TYPES`,
-`ALLOW_SERIES_SCOPE`, `AUTOCLOSE_ISSUES`, `POLL_MINUTES`, `RETRY_HOURS` and `MAX_ATTEMPTS` work here too, and `REPAIR_ISSUES=true` turns on
-Automatic Repair. In Seerr, replace its webhook address with the one from Settings > Connect > Seerr.
-
-### Upgrading from the version without a web UI
-Keep your container settings and `/config` folder. The first scan re-reads every file once (read only) to learn its
-tracks. Existing Sonarr/Radarr webhooks keep working without a key; System shows a warning until you switch them to
-the address with the key and turn on **Require API key**. The container runs as `PUID`:`PGID`, 99:100 unless you set them.
-
-Unraid doesn't apply template changes to a container you already have. To add the icon and the WebUI menu entry, edit the
-container, switch to Advanced View and set:
-- Icon URL: `https://raw.githubusercontent.com/ty8447/mendarr/main/unraid/icon.png`
-- WebUI: `http://[IP]:[PORT:8787]/`
-
 ## Connect other apps
 Settings > Connect takes an address and API key for each. **Test All** checks every connection at once; notification services get a
 test message.
