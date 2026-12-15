@@ -9,8 +9,6 @@ Mends the media you already have, next to Sonarr, Radarr and Seerr, with a web U
   issue once the new file is in place.
 - **Broken files:** finds files that can't be read and can ask for a new copy.
 
-It was called plex-audiofix before version 3, and includes what overseerr-redownload did.
-
 How it runs on its own:
 - **New imports:** Sonarr/Radarr send a webhook, and the file is fixed seconds after import.
 - **Everything else:** an hourly scan picks up new or changed files (the first run covers the whole library).
