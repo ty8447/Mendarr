@@ -52,8 +52,9 @@ def missing(only=None):
 
 
 def spoken(tracks):
-    """Languages of the tracks that are more than commentary."""
-    return {t["lang"] for t in tracks if t["type"] == "audio" and not t["commentary"]}
+    """Languages of the tracks that are more than commentary. If all of them are called that, it is what the file is about."""
+    audio = media.audio_of(tracks)
+    return {t["lang"] for t in [t for t in audio if not t["commentary"]] or audio}
 
 
 def language(code):
