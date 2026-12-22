@@ -256,11 +256,25 @@ class Finding(Case):
         self.find()
         self.hunt("queued", "Will try again")
         self.step()
-        self.w.down, self.f.rest_until = False, 0
+        self.w.down = False
+        self.f.library.clear()
         db.run("UPDATE hunts SET job=json_remove(job, '$.next_try')")
         self.w.movie_files[0]["path"] = self.file("movies", "Film (1999)", "another.mkv")
         self.step()
         self.hunt("problem", "don't manage this file")
+
+    def test_one_app_that_is_down_does_not_hold_up_the_other(self):
+        self.episodes(["jpn"])
+        self.read()
+        db.run("UPDATE services SET url='http://127.0.0.1:9' WHERE type='sonarr'")
+        self.w.releases["movie"] = [release("Film.1080p-ENG")]
+        self.f.add([(self.title("Serial"), 1), (self.title("Film"), -1)])
+        self.step()
+        self.assertEqual(self.w.grabs, ["Film.1080p-ENG"])
+        self.hunt("queued", "Will try again", "Serial season 1")
+        db.run("DELETE FROM services WHERE type='radarr'")
+        self.step()
+        self.hunt("problem", "no longer connected")
 
     def test_what_needs_no_search_does_not_hold_up_the_rest(self):
         for n in range(3):

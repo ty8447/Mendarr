@@ -80,7 +80,7 @@ class Finder(Repairs):
     def __init__(self, engine):
         super().__init__(engine)
         self.library, self.wanted = {}, (None, None)
-        self.auto_due = self.follow_due = self.searched_at = self.rest_until = 0
+        self.auto_due = self.follow_due = self.searched_at = self.failures = 0
 
     # ---- storage: like that of issues, in a table of its own ----
 
@@ -158,9 +158,12 @@ class Finder(Repairs):
         known = self.library.get(s["id"])
         if not known or known[0] < time.time() - LIBRARY or known[1] != s["url"]:
             try:
-                known = self.library[s["id"]] = (time.time(), s["url"], services.load(s))
-            except Exception as e:
-                raise Unreachable(f"{s['name']}: {connections.explain(e)}") from None
+                known = time.time(), s["url"], services.load(s)
+            except Exception as e:  # remembered as well, so that a long queue doesn't wait for it again and again
+                known = time.time(), s["url"], Unreachable(f"{s['name']}: {connections.explain(e)}")
+            self.library[s["id"]] = known
+        if isinstance(known[2], Unreachable):
+            raise known[2]
         return known[2]
 
     def prepare(self, row, unit):
@@ -168,7 +171,12 @@ class Finder(Repairs):
         mine = [s for s in services.all() if s["type"] in ("sonarr", "radarr")]
         if not mine:
             return self.say(row, "Connect Sonarr or Radarr first, in Settings > Connect", "warning", "problem")
-        found = [(s, f["ref"]) for s in mine for f in self.managed(s) if f["ref"] and f["path"] == row["path"]]
+        found, silent = [], None
+        for s in mine:
+            try:
+                found += [(s, f["ref"]) for f in self.managed(s) if f["ref"] and f["path"] == row["path"]]
+            except Unreachable as e:  # the other one may still know it
+                silent = e
         for s, ref in found:
             tv, here, wanted = s["type"] == "sonarr", services._here(s), set(unit["files"])
             files = self.from_arr(s, ref)
@@ -177,6 +185,8 @@ class Finder(Repairs):
             if parts:
                 row["job"].update(arr=s["id"], kind=s["type"], object_id=ref, remaining=sorted(i for i, _ in parts), original={str(i): f for i, f in parts}, good=0, wrong=[], unfound=0)
                 return s
+        if silent:
+            raise silent
         names = " and ".join(s["name"] for s in mine)
         self.say(row, f"{names} {'don' if len(mine) > 1 else 'doesn'}'t manage {'these files' if len(unit['files']) > 1 else 'this file'}, so {'they have' if len(unit['files']) > 1 else 'it has'} to be replaced by hand", "warning", "problem")
 
@@ -186,7 +196,7 @@ class Finder(Repairs):
     def start_next(self):
         """Search for the next one in the queue. -> True if it was dealt with without asking the indexers"""
         left = self.searches_left()
-        if left <= 0 or time.time() - self.searched_at < BETWEEN or time.time() < self.rest_until:
+        if left <= 0 or time.time() - self.searched_at < BETWEEN:
             return
         busy = db.value("SELECT COUNT(*) FROM hunts WHERE status='searching' AND COALESCE(level, '')!='warning'")
         if busy >= config.get("language_at_once"):
@@ -238,7 +248,7 @@ class Finder(Repairs):
                 job["seen"] = time.time()
                 return self.say(row, f"Not sure whether the download started: {e}", "warning")
             if isinstance(e, Unreachable):
-                self.rest_until = time.time() + 600  # nothing else will work either
+                self.failures += 1
                 job["tries"] -= self.searched_at == before
             if job["tries"] >= 3:
                 return self.say(row, f"Could not search: {e}", "error", "problem")
@@ -253,8 +263,10 @@ class Finder(Repairs):
         job = row["job"]
         if not job.get("seen"):  # the app stopped while it was searching
             return self.say(row, "The search was interrupted", "warning", "problem" if job.get("tries", 0) >= 3 else "queued")
+        s = services.get(job["arr"])
+        if not s:
+            return self.say(row, "The app that was downloading it is no longer connected", "warning", "problem")
         try:
-            s = services.get(job["arr"])
             files = self.current_files(s, job)
             fresh = {i: files[i] for i in job["remaining"] if files.get(i, 0) not in (0, job["original"].get(str(i), 0))}
             if fresh:
@@ -349,8 +361,9 @@ class Finder(Repairs):
             self.arrived, self.follow_due = False, time.time() + 60
             for r in db.rows("SELECT id FROM hunts WHERE status='searching' ORDER BY id"):
                 self.guarded(self.advance, r["id"])
+        self.failures = 0
         for _ in range(50):  # what needs no search, such as a file Radarr doesn't know, doesn't have to wait its turn
-            if not self.start_next():
+            if not self.start_next() or self.failures >= 3:
                 break
 
     def loop(self):
