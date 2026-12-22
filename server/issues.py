@@ -77,6 +77,9 @@ def counts():
 
 
 class Repairs:
+    OTHERS = "would also replace episodes nobody reported"  # why a release that covers more than needed isn't used
+    call = staticmethod(call)
+
     def __init__(self, engine):
         self.engine = engine
         self.events = queue.Queue(maxsize=5000)
@@ -499,11 +502,13 @@ class Repairs:
                     plans += [({"episodeId": i}, {i}) for i in sorted(ids)]
 
         grabbed, covered, total = 0, set(), Counter()
+        job["covered"] = []
         for query, need in plans:
             need = need - covered
             if not need or row["id"] in self.stopping:
                 continue
             self.say(row, "Searching the indexers")
+            self.before_search()
             releases = call(s, "/api/v3/release", timeout=SEARCH_TIMEOUT, **query)
             if len(need) > EPISODE_SEARCH_LIMIT:
                 releases.sort(key=lambda r: not r.get("fullSeason"))  # one season pack beats 20 downloads
@@ -518,7 +523,7 @@ class Repairs:
                 elif covers & covered:
                     reason = "overlaps another download"
                 elif not overwrites <= reported:
-                    reason = "would also replace episodes nobody reported"
+                    reason = self.OTHERS
                 else:
                     reason = self.why_not(rel, [files[f] for f in overwrites if f in files], ctx) or self.grab(s, row, rel)
                 if reason:
@@ -526,9 +531,13 @@ class Repairs:
                     continue
                 grabbed += 1
                 covered |= covers
+                job["covered"] = sorted(covered)
                 need = need - covers
             total += reasons
         return grabbed, ", ".join(f"{n}x {r}" for r, n in total.most_common(4)) or "the indexers returned nothing"
+
+    def before_search(self):
+        """Called before each question to the indexers."""
 
     def grab(self, s, row, rel):
         """Send a release to the download client. Returns None, or the reason it failed."""

@@ -326,7 +326,7 @@ function gate(setup, minPassword) {
 
 const NAV = [
   ["library", "Library", "library", [["library?kind=movie", "Movies"], ["library?kind=show", "TV Shows"]]],
-  ["wanted/needs_fix", "Wanted", "warn", [["wanted/needs_fix", "Needs Fixing"], ["wanted/hardlinked", "Waiting for Torrent"], ["wanted/no_preferred", "Language Not Found"], ["wanted/unlabeled", "Unlabeled Audio"], ["wanted/error", "Errors"]]],
+  ["wanted/needs_fix", "Wanted", "warn", [["wanted/needs_fix", "Needs Fixing"], ["wanted/hardlinked", "Waiting for Torrent"], ["wanted/no_preferred", "Language Not Found"], ["wanted/language", "Primary Language"], ["wanted/unlabeled", "Unlabeled Audio"], ["wanted/error", "Errors"]]],
   ["issues", "Issues", "issues", [["issues", "Open"], ["issues?filter=approval", "Approvals"], ["issues?filter=attention", "Needs You"], ["issues?filter=done", "Done"]]],
   ["queue", "Activity", "activity", [["queue", "Queue"], ["history", "History"]]],
   ["settings", "Settings", "settings", [["settings/mediamanagement", "Media Management"], ["settings/profiles", "Profiles"], ["settings/issues", "Issues"], ["settings/connect", "Connect"], ["settings/general", "General"], ["settings/ui", "UI"]]],
@@ -412,7 +412,7 @@ async function poll() {
       status = await api("status");
       showNow();
       view?.onStatus?.(status);
-      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0, status.issues, status.hearing, status.unlabeled]);
+      const s = JSON.stringify([status.counts, status.posters, status.queued, status.current?.id, status.paused, status.scan.running, status.checking > 0, status.issues, status.hearing, status.unlabeled, status.language]);
       const live = typeof view?.live === "function" ? view.live() : view?.live;
       // Redraw lists when something changed, but never under an open dialog.
       if (signature && s !== signature && live && !document.querySelector("dialog, .menu-list:popover-open") && resume <= 5 && (places.get(location.hash)?.pages || 1) <= 5) render(true); // far down a long list, stay put
@@ -728,6 +728,12 @@ async function titleView(id) {
       tool("scan", "Scan Again", async () => { await api(`titles/${id}/scan`, "POST", {}); toast("Reading files again", "info"); poll(); }),
       t.kind === "show" && tool("bookmark", "Monitoring", () => monitoringDialog(t, patch)),
       unknown > 0 && tool("tag", "Set Language", () => languageDialog(t.files, t.name)),
+      t.lacks_language && tool("search", L`Find ${langName(t.lacks_language)}`, async () => {
+        const r = await api(`language?title=${id}`);
+        if (!r.connected.length) throw new Error("Connect Sonarr or Radarr first, in Settings > Connect.");
+        if (!r.keys.length) throw new Error(r.items.some((i) => ["queued", "searching"].includes(i.hunt?.status)) ? "Mendarr is already looking for it. See Wanted > Primary Language." : "These files have audio without a language label, which may be the one you want. Press Detect under Wanted > Unlabeled Audio first.");
+        await findLanguage(r.keys, r);
+      }),
       tool("history", "History", () => historyDialog(t)),
       todo > 0 && tool("wrench", L`Fix ${plural(todo, "File")}`, async () => {
         if (await confirmDialog(L`Fix ${plural(todo, "File")}`, L`The audio tracks will be put in the order of your language ranking. Each copy is checked before it replaces the original.${status.dry_run ? " This happens even though dry run is on." : ""}`, "Fix")) { const r = await api(`titles/${id}/fix`, "POST", {}); toast(L`${plural(r.queued, "file")} queued`, "info"); await poll(); render(true); }
@@ -963,7 +969,7 @@ function browser(agent) {
 
 // ---- routing ----
 
-const VIEWS = { library: libraryView, title: titleView, wanted: (page, p) => (page === "unlabeled" ? unlabeledView(p) : wantedView(page)), issues: (arg, p) => issuesView(arg, p), queue: (_, p) => queueView(_, p), history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
+const VIEWS = { library: libraryView, title: titleView, wanted: (page, p) => (page === "unlabeled" ? unlabeledView(p) : page === "language" ? languageView(p) : wantedView(page)), issues: (arg, p) => issuesView(arg, p), queue: (_, p) => queueView(_, p), history: historyView, settings: (page) => settingsView(page), system: (page) => systemView(page) };
 
 async function render(quiet) {
   const [path, query] = location.hash.replace(/^#\/?/, "").split("?");

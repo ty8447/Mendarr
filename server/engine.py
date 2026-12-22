@@ -3,6 +3,7 @@ import collections, glob, http.client, json, logging, os, queue, re, shutil, sta
 from concurrent.futures import ThreadPoolExecutor
 
 from . import backup, categories, config, connections, db, hearing, logfiles, media, services
+from .finder import Finder
 from .issues import Repairs
 
 log = logging.getLogger("mendarr")
@@ -112,6 +113,7 @@ class Engine:
         self.service_data, self.service_errors, self.service_due = {}, {}, 0
         self.eval_lock = threading.RLock()
         self.repairs = Repairs(self)
+        self.finder = Finder(self)
 
     # ---- looking at files ----
 
@@ -146,6 +148,8 @@ class Engine:
             self._drop([r["id"] for r in gone])
             for r in outside("jobs"):  # history
                 db.run("DELETE FROM jobs WHERE id=?", r["id"])
+            for r in outside("hunts"):
+                db.run("DELETE FROM hunts WHERE id=?", r["id"])
             titles = [r["id"] for r in outside("titles") if not db.value("SELECT 1 FROM media WHERE title_id=?", r["id"])]
             for i in titles:
                 db.run("DELETE FROM titles WHERE id=?", i)
@@ -930,7 +934,7 @@ class Engine:
         self.recover()
         self.enforce_folders()
         self.evaluate()  # container variables may have changed since last time
-        for body in (self._scanner, self._intake, self._worker, self._checker, *[self._listener] * config.NUMBERS["detect_at_once"][1], self._posters, self._housekeeping, self.repairs.loop):
+        for body in (self._scanner, self._intake, self._worker, self._checker, *[self._listener] * config.NUMBERS["detect_at_once"][1], self._posters, self._housekeeping, self.repairs.loop, self.finder.loop):
             threading.Thread(target=self._loop, args=(body,), name=body.__name__, daemon=True).start()
 
 

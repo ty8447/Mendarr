@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY, service INTEGER NOT NU
   level TEXT, detail TEXT, job TEXT, opened REAL, updated REAL, finished REAL, UNIQUE(service, ref));
 CREATE TABLE IF NOT EXISTS issue_log(id INTEGER PRIMARY KEY, issue INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, time REAL, level TEXT, message TEXT);
 CREATE INDEX IF NOT EXISTS issue_log_issue ON issue_log(issue);
+CREATE TABLE IF NOT EXISTS hunts(id INTEGER PRIMARY KEY, path TEXT NOT NULL, season INTEGER NOT NULL, label TEXT NOT NULL, lang TEXT NOT NULL,
+  status TEXT NOT NULL, level TEXT, detail TEXT, job TEXT, by_hand INTEGER NOT NULL DEFAULT 0, created REAL, updated REAL, finished REAL, UNIQUE(path, season));
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, finished);
 """
 

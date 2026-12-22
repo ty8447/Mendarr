@@ -330,3 +330,4 @@ blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--line); b
 @media (prefers-reduced-motion: reduce) { .film, .frame, .frame i { animation: none; } .spin, .busy::after { animation-duration: 4s, .2s; } }
 .btn.primary.busy::after { background: var(--on-accent); } .btn.danger.busy::after { background: var(--danger-text); }
 .ticks { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 28px; }
+.roomy { min-width: 7.5rem; }
