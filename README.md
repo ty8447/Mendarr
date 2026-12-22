@@ -7,6 +7,7 @@ Mends the media you already have, next to Sonarr, Radarr and Seerr, with a web U
   Mendarr puts the tracks in the order of your languages (MKV via mkvmerge, MP4 via ffmpeg; lossless remux, nothing re-encoded).
 - **Reported issues:** when someone reports a bad file in Seerr, it has Sonarr or Radarr download a different release and closes the
   issue once the new file is in place.
+- **Primary language:** finds files that lack the language you want, and has Sonarr or Radarr replace them with a release that has it.
 - **Broken files:** finds files that can't be read and can ask for a new copy.
 
 How it runs on its own:
@@ -62,6 +63,21 @@ language it is, open the file (or use **Set Language** on the title or under Wan
 ### Monitoring
 Works like Sonarr and Radarr: a filled bookmark on a title, season or episode means it is fixed automatically. New episodes
 follow their season, and an upgraded file keeps the choice you made. **Select Titles** in the library changes many at once.
+
+### Finding your primary language
+**Wanted > Primary Language** lists the movies and seasons without a track in the language at the top of their ranking (commentary
+doesn't count). **Find**, for one, a selection or all, has Sonarr or Radarr search for a release that has it, download it and put it
+in place of the file you have. Connect Sonarr and Radarr first; Mendarr recognizes files by their path, so the path map has to be right.
+- A release is only used if it says it has the language, its quality and custom format score are at least as good as those of your
+  file, and Sonarr or Radarr has no other objection. What was found and why nothing fit is listed per title.
+- Your file is never deleted by Mendarr. It stays until Sonarr or Radarr has imported the new one.
+- Names of releases are often wrong, so the new file is read when it arrives. If it doesn't have the language, the title is marked
+  **Needs You**, and that release isn't used again.
+- Files with unlabeled audio are left out, because that audio may be the language you want. Use **Detect** under Unlabeled Audio first.
+- Settings > Profiles limits it to 50 searches a day and 3 downloads at once. **Find Automatically** goes through every monitored
+  title by itself; it is off by default, and waits while dry run is on.
+- If a language is set in the quality profile in Radarr, such as Original, Radarr refuses other releases. Set it to Any there. To keep
+  Sonarr or Radarr from later upgrading to a release without your language, give the language a score with a custom format.
 
 ### Reported issues
 Connect Seerr (or Jellyseerr or Overseerr) with Sonarr and Radarr, and open issues show up under **Issues**. Open one and choose

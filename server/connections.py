@@ -5,7 +5,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from . import config, db
 
 log = logging.getLogger("mendarr")
-EVENTS = {"fixed": "On File Fixed", "failed": "On Fix Failed", "issue": "On Reported Issue", "approval": "On Approval Needed", "health": "On Health Issue", "restored": "On Health Restored",
+EVENTS = {"fixed": "On File Fixed", "failed": "On Fix Failed", "issue": "On Reported Issue", "approval": "On Approval Needed", "language": "On Language Search", "health": "On Health Issue", "restored": "On Health Restored",
           "update": "On Application Update", "security": "On Security Event"}
 
 

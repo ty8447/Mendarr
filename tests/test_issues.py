@@ -30,6 +30,8 @@ class World:
         self.issues, self.resolved, self.grabs, self.searches, self.methods = {}, [], [], [], set()
         self.queue, self.releases, self.down = [], {}, False
         self.comments, self.refuse = [], False
+        self.show_path = self.movie_path = None
+        self.original = "Japanese"
         self.webhook = {"enabled": True, "types": 256 + 2048, "options": {"webhookUrl": "http://nas:8787/api/webhook/seerr?apikey=x"}}
         # Season 1 has 5 episodes on disk and a 6th that hasn't aired.
         self.episodes = [{"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "episodeFileId": 500 + n if n < 6 else 0,
@@ -64,8 +66,8 @@ def serve(w):
         web.get(path, endpoint=path)(lambda **_: jsonify(answer()))
     get("/api/v1/issue", lambda: {"results": [i for i in w.issues.values() if i["status"] == 1]})
     get("/api/v1/settings/notifications/webhook", lambda: w.webhook)
-    get("/api/v3/series", lambda: [{"id": 7, "tvdbId": 11, "title": "Show"}])
-    get("/api/v3/movie", lambda: [{"id": 8, "tmdbId": 22, "title": "Film", "year": 1999}])
+    get("/api/v3/series", lambda: [{"id": 7, "tvdbId": 11, "title": "Show", "path": w.show_path, "originalLanguage": {"name": w.original}}])
+    get("/api/v3/movie", lambda: [{"id": 8, "tmdbId": 22, "title": "Film", "year": 1999, "path": w.movie_path, "originalLanguage": {"name": w.original}}])
     get("/api/v3/series/7", lambda: {"id": 7, "qualityProfileId": 1})
     get("/api/v3/movie/8", lambda: {"id": 8, "qualityProfileId": 1})
     get("/api/v3/episode", lambda: w.episodes)

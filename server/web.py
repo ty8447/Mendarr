@@ -5,7 +5,7 @@ from urllib.parse import quote, urlsplit
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from . import approvals, auth, backup, categories, config, connections, db, hearing, issues, labels, logfiles, media, sandbox, services
+from . import approvals, auth, backup, categories, config, connections, db, finder, hearing, issues, labels, logfiles, media, sandbox, services
 from .engine import NEXT, engine, health, log_buffer, plex, plex_ready
 
 log = logging.getLogger("mendarr")
@@ -433,6 +433,7 @@ def title(tid):
                     "languages": json.loads(t["languages"] or "null"), "default_languages": inherited, "default_from": folder,
                     "ranking": rules.ranking(t["path"], t["languages"], t["original"]), "previous": beside.get("previous"), "next": beside.get("next"),
                     "links": services.links(t, engine.service_data),
+                    "lacks_language": next((u["lang"] for u in finder.missing(tid).values()), None),
                     "chapters": chapters, "files": files})
 
 
@@ -776,7 +777,7 @@ def status():
                    hearing=dict(busy=bool(engine.hearing), waiting=len(engine.to_hear), done=engine.heard_done),
                    unlabeled=db.value(f"SELECT COUNT(*) || ' ' || COALESCE(SUM(m.id), 0) FROM media m WHERE m.unlabeled>0 AND NOT {labels.ACTIVE}"),
                    posters=db.value("SELECT COUNT(*) FROM titles WHERE art!=''"),
-                   issues={**issues.counts(), "rev": engine.repairs.rev},
+                   issues={**issues.counts(), "rev": engine.repairs.rev}, language=engine.finder.rev,
                    health=len([h for h in health() if h["level"] != "info"]))
 
 
@@ -887,6 +888,9 @@ def save_settings():
         engine.scan_now.set()
     if any(k.startswith("issue") for k in (*changes, *reset)):
         engine.repairs.check_now()
+    if {"find_language", "language_searches_per_day", "language_at_once", "language_retry_days", "dry_run", "preferred_languages", "folder_languages"} & {*changes, *reset}:
+        engine.finder.auto_due = 0
+        engine.finder.wake.set()
     if {"plex_url", "plex_token", "plex_path_map"} & {*changes, *reset}:
         engine.art_due = 0
         engine.art_now.set()
@@ -1162,6 +1166,67 @@ def clear_log_files():
     return jsonify(ok=True)
 
 
+# ---- files without the primary language ----
+
+LANGUAGE_FILTERS = {
+    "": lambda i: i["files"] or i["unsure"], "working": lambda i: i["hunt"] and i["hunt"]["status"] in finder.ACTIVE,
+    "failed": lambda i: i["hunt"] and i["hunt"]["status"] in finder.FAILED, "done": lambda i: i["hunt"] and i["hunt"]["status"] == "done",
+}
+LANGUAGE_ORDER = {"searching": 0, "queued": 1, "problem": 2, "not_found": 3, "stopped": 4}
+
+
+def hunt_json(r):
+    if not r:
+        return None
+    progress = engine.finder.progress.get(r["id"]) if r["status"] == "searching" else None
+    job = json.loads(r["job"] or "{}")
+    return dict(id=r["id"], status=r["status"], level=r["level"], detail=r["detail"], updated=r["updated"], log=[dict(time=t, level=l, message=m) for t, l, m in reversed(job.get("log", []))],
+                progress=dict(part=progress[0], left=progress[1]) if progress else None)
+
+
+@app.get("/api/language")
+def lacking_language():
+    """Movies and seasons without the language that comes first in their ranking."""
+    page, size = page_number(), page_size()
+    everything, chosen = finder.overview(), request.args.get("filter", "")
+    if tid := request.args.get("title", None, int):
+        everything = [i for i in everything if i["title_id"] == tid]
+    items = sorted(filter(LANGUAGE_FILTERS.get(chosen, LANGUAGE_FILTERS[""]), everything), key=(lambda i: -(i["hunt"]["finished"] or 0)) if chosen == "done" else lambda i: (
+        LANGUAGE_ORDER.get(i["hunt"] and i["hunt"]["status"], 5), not i["files"], i["name"].lower(), i["season"] or 0))
+    open_ones = [i for i in items if i["files"] and not (i["hunt"] and i["hunt"]["status"] in finder.ACTIVE)]
+    shown = [{**i, "hunt": hunt_json(i["hunt"])} for i in items[(page - 1) * size:page * size]]
+    return jsonify(items=shown, total=len(items), page=page, pages=max(1, -(-len(items) // size)), counts={k: sum(bool(f(i)) for i in everything) for k, f in LANGUAGE_FILTERS.items()},
+                   keys=[[i["title_id"], i["season"]] for i in open_ones] if page == 1 else None, unsure=sum(i["unsure"] for i in everything),
+                   connected=sorted({s["type"] for s in services.all()} & {"sonarr", "radarr"}), auto=config.get("find_language"), dry_run=config.get("dry_run"),
+                   per_day=config.get("language_searches_per_day"), left=max(0, engine.finder.searches_left()))
+
+
+def language_keys():
+    keys = body().get("items")
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 50000 or not all(isinstance(k, list) and len(k) == 2 and type(k[0]) is int and (k[1] is None or type(k[1]) is int) for k in keys):
+        abort(400, "Select some titles first.")
+    return [(t, finder.NO_SEASON if s is None else s) for t, s in keys]
+
+
+@app.post("/api/language/find")
+def find_language():
+    keys = language_keys()
+    if not {s["type"] for s in services.all()} & {"sonarr", "radarr"}:
+        abort(409, "Connect Sonarr or Radarr first, in Settings > Connect.")
+    n = engine.finder.add(keys)
+    log.info("language: %d movies and seasons queued by %r", n, g.user["username"] if g.user else "API key")
+    return jsonify(count=n)
+
+
+@app.post("/api/language/stop")
+def stop_language():
+    """Without items: everything that is waiting or being worked on."""
+    keys = set(language_keys()) if body().get("items") else None
+    ids = [r["id"] for r in db.rows("SELECT h.id, h.season, t.id title FROM hunts h LEFT JOIN titles t ON t.path=h.path WHERE h.status IN ('queued', 'searching')") if keys is None or (r["title"], r["season"]) in keys]
+    engine.finder.halt(ids)
+    return jsonify(count=len(ids))
+
+
 # ---- reported issues ----
 
 ISSUE_FILTERS = {"": "i.status NOT IN ('resolved', 'closed', 'rejected')", "approval": "i.status='approval'", "working": "i.status IN ('searching', 'fixing', 'imported')",
@@ -1283,6 +1348,7 @@ def webhook():
         engine.submit(p, "webhook")
     if isinstance(data, dict) and str(data.get("eventType")).lower() not in ("grab", "test"):
         engine.repairs.file_arrived()
+        engine.finder.file_arrived()
     log.info("webhook %r: checking %s", str(data.get("eventType"))[:40] if isinstance(data, dict) else None, paths[:20] or "nothing")
     return jsonify(checking=len(paths))
 

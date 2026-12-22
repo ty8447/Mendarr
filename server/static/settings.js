@@ -182,7 +182,12 @@ async function profilesPage(s, form, data) {
     fieldset("Track Choice",
       form.choice("same_language", "Same Language", [["file", "First in the file"], ["most", "Most channels (surround)"], ["fewest", "Fewest channels (stereo)"]], "Which track leads when a file has several in one language. Commentary never leads if there is another."),
       form.toggle("commentary_last", "Commentary Last", "Move commentary tracks behind all other audio"),
-      form.choice("untagged_language", "Untagged Audio", [["", "Leave alone"], ...languagesByName().map(([c, n]) => [c, L`Assume ${n}`])], "How to treat tracks that don't say which language they are. Tagged tracks always win."))] };
+      form.choice("untagged_language", "Untagged Audio", [["", "Leave alone"], ...languagesByName().map(([c, n]) => [c, L`Assume ${n}`])], "How to treat tracks that don't say which language they are. Tagged tracks always win.")),
+    fieldset("Finding the Primary Language", h("p", { class: "dim" }, "Has Sonarr or Radarr replace files that lack the language at the top of their ranking. See Wanted > Primary Language. The file you have stays until the new one is imported."),
+      form.toggle("find_language", "Find Automatically", "Look for every monitored file that lacks it, a few at a time. This can download a large part of your library again. Off: only what you choose under Wanted."),
+      form.number("language_searches_per_day", "Searches per Day", "Each one asks all your indexers, and many of them limit how often you may ask."),
+      form.number("language_at_once", "Downloads at Once", "Wait with the next search while this many are still downloading"),
+      form.number("language_retry_days", "Search Again After", "Days until something that wasn't found is searched again. Only when finding automatically."))] };
 }
 
 // ---- connect ----

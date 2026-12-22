@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from . import db
 from .media import LANGUAGES, norm, plan
 
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 
 ORIGINAL = "original"  # in a ranking: the language the title was made in, as known by Sonarr or Radarr
 _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()]
@@ -55,6 +55,10 @@ SETTINGS = {
     "issues_poll_minutes": ("POLL_MINUTES", "10", int),
     "issues_retry_hours": ("RETRY_HOURS", "6", int),
     "issues_max_searches": ("MAX_ATTEMPTS", "3", int),
+    "find_language": ("FIND_LANGUAGE", "false", _bool),
+    "language_searches_per_day": ("LANGUAGE_SEARCHES_PER_DAY", "50", int),
+    "language_at_once": ("LANGUAGE_AT_ONCE", "3", int),
+    "language_retry_days": ("LANGUAGE_RETRY_DAYS", "30", int),
     "set_permissions": ("SET_PERMISSIONS", "false", _bool),
     "chmod_files": ("CHMOD_FILES", "664", str.strip),
     "chown_group": ("CHOWN_GROUP", "", str.strip),
@@ -94,6 +98,7 @@ BOOLEANS = {k for k, (_, _, parse) in SETTINGS.items() if parse is _bool}
 NUMBERS = {"detect_at_once": (1, 8, "files"), "interval_minutes": (1, 10080, "minutes"), "min_file_age_minutes": (0, 10080, "minutes"),
            "backup_interval_days": (0, 365, "days"), "backup_retention_days": (0, 3650, "days"),
            "issues_poll_minutes": (1, 1440, "minutes"), "issues_retry_hours": (1, 720, "hours"), "issues_max_searches": (1, 20, "searches"), "issues_auto_limit": (0, 1000, "repairs"),
+           "language_searches_per_day": (1, 500, "searches"), "language_at_once": (1, 20, "downloads"), "language_retry_days": (1, 365, "days"),
            "min_free_space_gb": (0, 100_000, "gigabytes"), "log_size_limit": (1, 10, "megabytes"), "proxy_port": (1, 65535, "a port"),
            "session_hours": (1, 168, "hours"), "session_days": (1, 90, "days"), "login_attempts": (3, 20, "attempts")}
 UI_LANGUAGES = {"en": "English"}  # every file in static/lang adds one: {"_name": "Español", "English text": "its translation"}
@@ -403,6 +408,11 @@ class Rules:
     def inherited(self, path):
         """-> (ranking, folder it was set for or None) for titles without a ranking of their own."""
         return next(((langs, folder) for folder, langs in self.folders if path == folder or inside(path, [folder])), (self.default, None))
+
+    def primary(self, path, own=None, original=None):
+        """The language that should come first, or None if that is the original language and nobody knows which one that is."""
+        first = (json.loads(own) if own else self.inherited(path)[0])[0]
+        return original if first == ORIGINAL else first
 
     def ranking(self, path, own=None, original=None):
         """The languages that apply to a file: its title's, else its folder's, else the default, with "original" filled in."""
